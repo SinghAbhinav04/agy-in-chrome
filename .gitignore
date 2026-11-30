@@ -1,0 +1,4 @@
+node_modules/
+mcp_config.json
+*.log
+.DS_Store
