@@ -45,9 +45,22 @@ const bridge = {
   pending: new Map(),
 };
 
+function trustedOrigin(origin) {
+  return !origin || origin.startsWith('chrome-extension://');
+}
+
 function startBridgeServer() {
   return new Promise(resolve => {
     const httpServer = http.createServer((req, res) => {
+      // Web pages must not reach the bridge: a site could otherwise drive
+      // your logged-in Chrome with a cross-site POST. Browsers always send an
+      // Origin header on such requests; agy's own calls and the extension
+      // either send none or a chrome-extension:// origin.
+      if (!trustedOrigin(req.headers.origin)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
       if (req.method === 'GET' && req.url === '/health') {
         res.writeHead(200, {'content-type': 'application/json'});
         res.end(
@@ -60,6 +73,11 @@ function startBridgeServer() {
         return;
       }
       if (req.method === 'POST' && req.url === '/rpc') {
+        if (!String(req.headers['content-type'] || '').startsWith('application/json')) {
+          res.writeHead(415);
+          res.end();
+          return;
+        }
         let body = '';
         req.on('data', chunk => (body += chunk));
         req.on('end', async () => {
@@ -79,7 +97,15 @@ function startBridgeServer() {
       res.end();
     });
 
-    const wss = new WebSocketServer({server: httpServer, maxPayload: 64 * 1024 * 1024});
+    const wss = new WebSocketServer({
+      server: httpServer,
+      maxPayload: 64 * 1024 * 1024,
+      // Only the extension may connect; a web page can't fake its Origin.
+      verifyClient: ({origin}) => String(origin || '').startsWith('chrome-extension://'),
+    });
+    // Port already taken (another agy window owns the bridge): the http error
+    // handler below makes this process a client; the ws copy must not crash it.
+    wss.on('error', () => {});
     wss.on('connection', ws => {
       bridge.socket = ws;
       ws.on('message', raw => {
@@ -119,6 +145,7 @@ function startBridgeServer() {
 
     httpServer.on('error', () => {
       bridge.isServerOwner = false;
+      httpServer.close();
       resolve();
     });
     httpServer.listen(BRIDGE_PORT, '127.0.0.1', () => {
@@ -201,8 +228,17 @@ async function handleBridgeMethod(method, params = {}) {
 }
 let lastAutoStopped = null;
 
+// When the agy window that owned the bridge port closes, the next session to
+// notice takes the port over, and the extension reconnects to it.
+let lastTakeover = 0;
+async function takeOverBridge() {
+  if (bridge.isServerOwner || Date.now() - lastTakeover < 1000) return;
+  lastTakeover = Date.now();
+  await startBridgeServer();
+}
+
 async function isBridgeConnected(waitMs = 0) {
-  const deadline = Date.now() + waitMs;
+  let deadline = Date.now() + waitMs;
   while (true) {
     if (bridge.isServerOwner) {
       if (bridge.socket && bridge.socket.readyState === 1) return true;
@@ -210,21 +246,44 @@ async function isBridgeConnected(waitMs = 0) {
       try {
         const res = await fetch(`http://127.0.0.1:${BRIDGE_PORT}/health`);
         if (res.ok && (await res.json()).connected) return true;
-      } catch {}
+      } catch {
+        await takeOverBridge();
+        // Just took the port: give the extension time to reconnect (it backs
+        // off up to 15s while nothing is listening).
+        if (bridge.isServerOwner) deadline = Math.max(deadline, Date.now() + 16000);
+      }
     }
     if (Date.now() >= deadline) return false;
     await new Promise(r => setTimeout(r, 200));
   }
 }
 
+// One id per agy session (MCP server process), so several sessions sharing
+// one Chrome each keep their own current tab.
+const SESSION_ID = `s${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
+
 async function callExtensionBridge(method, params = {}) {
-  const full = {groupTitle: state.groupTitle, groupColor: state.groupColor, background: state.background, ...params};
+  const full = {
+    groupTitle: state.groupTitle,
+    groupColor: state.groupColor,
+    background: state.background,
+    session: SESSION_ID,
+    ...params,
+  };
   if (bridge.isServerOwner) return await handleBridgeMethod(method, full);
-  const res = await fetch(`http://127.0.0.1:${BRIDGE_PORT}/rpc`, {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify({method, params: full}),
-  });
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${BRIDGE_PORT}/rpc`, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({method, params: full}),
+    });
+  } catch {
+    // Owner went away: take over and wait for the extension to reconnect.
+    await takeOverBridge();
+    if (!(await isBridgeConnected(16000))) throw new Error('EXTENSION_NOT_CONNECTED');
+    return await callExtensionBridge(method, params);
+  }
   const json = await res.json();
   if (!json.ok) throw new Error(json.error || 'Extension RPC failed');
   return json.result;
@@ -340,7 +399,9 @@ function formatSnapshot(snap, {mode = 'full', key} = {}) {
     if (removed) out.push(`(${removed} element(s) gone)`);
     return out.join('\n');
   }
-  return [header, ...lines.values()].join('\n');
+  const out = [header, ...lines.values()];
+  if (snap.more) out.push('(more elements: use query=, viewportOnly, or a higher maxElements)');
+  return out.join('\n');
 }
 
 function text(t) {
@@ -370,7 +431,7 @@ function saveImage(base64, format, name) {
 // MCP tools. Descriptions are kept short on purpose: every tool schema is sent
 // to the model on every turn.
 // ---------------------------------------------------------------------------
-const server = new McpServer({name: 'agy-in-chrome', version: '2.1.2'});
+const server = new McpServer({name: 'agy-in-chrome', version: '2.2.0'});
 
 server.registerTool(
   'pilot_start',
@@ -412,7 +473,7 @@ server.registerTool(
     const recs = (await callExtensionBridge('recordStatus').catch(() => ({active: []}))).active;
     const lines = (res.tabs || []).map(t => {
       const rec = recs.find(r => r.tabId === t.tabId);
-      return `${t.active ? '*' : ' '}[${t.tabId}] ${t.title.slice(0, 60)} | ${t.url.slice(0, 100)}${rec ? ` | REC ${rec.recId} ${rec.seconds}s` : ''}`;
+      return `${t.current ? '*' : ' '}[${t.tabId}] ${t.title.slice(0, 60)} | ${t.url.slice(0, 100)}${t.other ? ' | other agy session' : ''}${rec ? ` | REC ${rec.recId} ${rec.seconds}s` : ''}`;
     });
     return text(lines.length ? lines.join('\n') : `No tabs in "${state.groupTitle}".`);
   },
@@ -483,16 +544,17 @@ server.registerTool(
       'List interactive elements as [uid] lines (stable uids; sees shadow DOM and same-origin iframes). query= finds elements by words, best first.',
     inputSchema: {
       query: z.string().optional().describe('e.g. "login button", "search box".'),
+      frame: z.string().optional().describe('List one cross-origin iframe, e.g. "f7".'),
       viewportOnly: z.boolean().optional(),
       maxElements: z.number().optional().describe('Default 60 (20 with query).'),
       tabId: tabIdArg,
     },
   },
-  async ({query, maxElements, viewportOnly, tabId}) => {
+  async ({query, frame, maxElements, viewportOnly, tabId}) => {
     await requireBridge();
-    const snap = await callExtensionBridge('snapshot', {query, maxElements: maxElements ?? (query ? 20 : 60), viewportOnly, tabId});
-    // Filtered results must not replace the cached full snapshot used for diffs.
-    return text(formatSnapshot(snap, query ? {key: 'find'} : {}));
+    const snap = await callExtensionBridge('snapshot', {query, frame, maxElements: maxElements ?? (query ? 20 : 60), viewportOnly, tabId});
+    // Filtered or frame results must not replace the cached full snapshot used for diffs.
+    return text(formatSnapshot(snap, query || frame ? {key: 'find'} : {}));
   },
 );
 
@@ -875,6 +937,24 @@ server.registerTool(
 );
 
 server.registerTool(
+  'pilot_downloads',
+  {
+    description: 'Recent downloads with their saved file paths. wait=true waits for the one just started to finish.',
+    inputSchema: {wait: z.boolean().optional(), timeout: z.number().optional(), limit: z.number().optional()},
+  },
+  async args => {
+    await requireBridge();
+    const list = await callExtensionBridge('downloads', args);
+    if (!list.length) return text('no downloads');
+    return text(
+      list
+        .map(d => `${d.state}${d.error ? ` (${d.error})` : ''} ${d.file || '(no file yet)'} ${d.bytes ? `${Math.round(d.bytes / 1024)}KB` : ''} <- ${String(d.url).slice(0, 100)}`)
+        .join('\n'),
+    );
+  },
+);
+
+server.registerTool(
   'pilot_close_tab',
   {description: 'Close one agent tab.', inputSchema: {tabId: tabIdArg}},
   async ({tabId}) => {
@@ -890,7 +970,7 @@ server.registerTool(
   async () => {
     await requireBridge();
     const res = await callExtensionBridge('closeGroup');
-    return text(`closed ${res.closedCount ?? 0} tab(s)`);
+    return text(`closed ${res.closedCount ?? 0} tab(s)${res.kept ? `; kept ${res.kept} used by another agy session` : ''}`);
   },
 );
 

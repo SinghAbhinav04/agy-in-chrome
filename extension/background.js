@@ -85,6 +85,7 @@ function openSocket() {
     ws = socket;
 
     socket.onopen = () => {
+      socket.__opened = true;
       logBridge('ws open');
       failures = 0;
       nextTryAt = 0;
@@ -134,6 +135,14 @@ function openSocket() {
         keepaliveTimer = null;
       }
       setBadge(false);
+      // A bridge that was up and went away is usually another agy window
+      // taking over the port: retry fast first, then back off.
+      if (socket.__opened) {
+        failures = 0;
+        nextTryAt = 0;
+        scheduleReconnect(700);
+        return;
+      }
       if (!ev?.wasClean) failures++;
       nextTryAt = Date.now() + backoffMs() - 50;
       scheduleReconnect();
@@ -247,6 +256,7 @@ async function openTab(
   groupTitle = DEFAULT_GROUP_TITLE,
   color = DEFAULT_GROUP_COLOR,
   active = true,
+  session = 'default',
 ) {
   const existingGroup = await findGroup(groupTitle);
   let targetWindowId = existingGroup?.windowId;
@@ -284,6 +294,7 @@ async function openTab(
     collapsed: false,
   });
 
+  claimTab(tab.id, session);
   await ensureDebugger(tab.id);
   if (url && url !== 'about:blank') {
     await chrome.tabs.update(tab.id, {url});
@@ -310,7 +321,27 @@ async function openTab(
   };
 }
 
-async function resolveGroupTab(tabId, groupTitle = DEFAULT_GROUP_TITLE) {
+// Several agy sessions can share one Chrome. Each session gets its own
+// current tab; a tab belongs to the session that opened or last used it, and
+// a tab whose session has been quiet for 10 minutes (or is unknown) can be
+// adopted by another session.
+const tabOwner = new Map(); // tabId -> session
+const sessionTab = new Map(); // session -> tabId
+const sessionSeen = new Map(); // session -> last command time
+const SESSION_IDLE_MS = 10 * 60 * 1000;
+
+function claimTab(tabId, session = 'default') {
+  tabOwner.set(tabId, session);
+  sessionTab.set(session, tabId);
+}
+
+function ownedByOther(tabId, session) {
+  const owner = tabOwner.get(tabId);
+  if (!owner || owner === session) return false;
+  return Date.now() - (sessionSeen.get(owner) || 0) < SESSION_IDLE_MS;
+}
+
+async function resolveGroupTab(tabId, groupTitle = DEFAULT_GROUP_TITLE, session = 'default') {
   const info = await listGroupTabs(groupTitle);
   if (tabId !== undefined && tabId !== null) {
     const found = info.tabs.find(t => t.tabId === tabId);
@@ -319,34 +350,43 @@ async function resolveGroupTab(tabId, groupTitle = DEFAULT_GROUP_TITLE) {
         `Tab ${tabId} is not inside the "${groupTitle}" tab group.`,
       );
     }
+    if (!ownedByOther(found.tabId, session)) claimTab(found.tabId, session);
     return found;
   }
-  const active = info.tabs.find(t => t.active) || info.tabs[info.tabs.length - 1];
-  if (active) return active;
-  return await openTab('about:blank', groupTitle, DEFAULT_GROUP_COLOR, true);
+  const mineId = sessionTab.get(session);
+  const mine = info.tabs.find(t => t.tabId === mineId);
+  if (mine) return mine;
+  const free = info.tabs.filter(t => !ownedByOther(t.tabId, session));
+  const pick = free.find(t => t.active) || free[free.length - 1];
+  if (pick) {
+    claimTab(pick.tabId, session);
+    return pick;
+  }
+  return await openTab('about:blank', groupTitle, DEFAULT_GROUP_COLOR, true, session);
 }
 
 async function ensureGroup(
   groupTitle = DEFAULT_GROUP_TITLE,
   color = DEFAULT_GROUP_COLOR,
   initialUrl,
+  session = 'default',
 ) {
   const existing = await listGroupTabs(groupTitle);
   if (initialUrl) {
-    const opened = await openTab(initialUrl, groupTitle, color, true);
+    const opened = await openTab(initialUrl, groupTitle, color, true, session);
     const updated = await listGroupTabs(groupTitle);
     return {opened, ...updated};
   }
   if (existing.tabs.length === 0) {
-    const opened = await openTab('about:blank', groupTitle, color, true);
+    const opened = await openTab('about:blank', groupTitle, color, true, session);
     const updated = await listGroupTabs(groupTitle);
     return {opened, ...updated};
   }
   return existing;
 }
 
-async function activateTab(tabId, groupTitle = DEFAULT_GROUP_TITLE) {
-  const target = await resolveGroupTab(tabId, groupTitle);
+async function activateTab(tabId, groupTitle = DEFAULT_GROUP_TITLE, session = 'default') {
+  const target = await resolveGroupTab(tabId, groupTitle, session);
   const tab = await chrome.tabs.update(target.tabId, {active: true});
   if (tab?.windowId !== undefined) {
     await chrome.windows.update(tab.windowId, {focused: true}).catch(() => {});
@@ -360,22 +400,25 @@ async function activateTab(tabId, groupTitle = DEFAULT_GROUP_TITLE) {
   };
 }
 
-async function closeTab(tabId, groupTitle = DEFAULT_GROUP_TITLE) {
-  const target = await resolveGroupTab(tabId, groupTitle);
+async function closeTab(tabId, groupTitle = DEFAULT_GROUP_TITLE, session = 'default') {
+  const target = await resolveGroupTab(tabId, groupTitle, session);
   await chrome.tabs.remove(target.tabId);
   attachedDebugTabs.delete(target.tabId);
   return {closedTabId: target.tabId};
 }
 
-async function closeGroup(groupTitle = DEFAULT_GROUP_TITLE) {
+async function closeGroup(groupTitle = DEFAULT_GROUP_TITLE, session = 'default') {
   const info = await listGroupTabs(groupTitle);
   if (!info.groupId || info.tabs.length === 0) {
     return {closedCount: 0};
   }
-  const ids = info.tabs.map(t => t.tabId);
+  // Never close tabs another agy session is still using.
+  const ids = info.tabs.filter(t => !ownedByOther(t.tabId, session)).map(t => t.tabId);
+  if (!ids.length) return {closedCount: 0, kept: info.tabs.length};
   for (const id of ids) attachedDebugTabs.delete(id);
   await chrome.tabs.remove(ids);
-  return {closedCount: ids.length};
+  const kept = info.tabs.length - ids.length;
+  return {closedCount: ids.length, ...(kept ? {kept} : {})};
 }
 
 const dialogLog = new Map(); // tabId -> ["confirm: Leave site? (accepted)"]
@@ -426,16 +469,7 @@ async function sendCdp(tabId, method, params = {}) {
   return await chrome.debugger.sendCommand({tabId}, method, params);
 }
 
-async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, query = '') {
-  await ensureOverlay(tabId);
-  for (let i = 0; i < 10; i++) {
-    const pending = await execIn(tabId, () => window.__agyDom?.framesPending() || 0).catch(() => 0);
-    if (!pending) break;
-    await sleep(100);
-  }
-  const [{result}] = await chrome.scripting.executeScript({
-    target: {tabId},
-    func: (limit, viewportOnly, query) => {
+const SNAPSHOT_FN = (limit, viewportOnly, query) => {
       const D = window.__agyDom;
       const SEL = D.INTERACTIVE;
       const NATIVE = 'a, button, input, textarea, select, summary, [role], [contenteditable]';
@@ -448,6 +482,7 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, 
       const vw = innerWidth;
       const labels = new Map();
       const items = [];
+      let more = false;
       for (const el of D.all(SEL)) {
         const b = D.box(el);
         if (b.width < 2 || b.height < 2) continue;
@@ -500,7 +535,10 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, 
         }
         labels.set(el, lab);
         items.push({uid, tag, type, role, label: lab, href: href.slice(0, 80), value: val.slice(0, 40), state: states.join(','), score});
-        if (!words.length && items.length >= limit) break;
+        if (!words.length && items.length >= limit) {
+          more = true;
+          break;
+        }
       }
       window.__agyNextUid = next;
       let out = items;
@@ -510,10 +548,132 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, 
         url: location.href,
         elements: out.map(({score, ...e}) => e),
         ...(words.length ? {matches: items.length} : {}),
+        ...(more ? {more: true} : {}),
       };
+    };
+
+// Cross-origin iframes (payment fields, embedded forms) are separate documents
+// the top page can't read, so they are scripted one frame at a time. Only
+// frames directly inside the page are handled.
+async function crossOriginFrames(tabId) {
+  const res = await chrome.scripting
+    .executeScript({
+      target: {tabId, allFrames: true},
+      func: () => {
+        if (window === top) return null;
+        try {
+          void parent.document;
+          return null; // same-origin: already covered by the top page walk
+        } catch {}
+        if (parent !== top) return null;
+        return {href: location.href, title: document.title, w: innerWidth, h: innerHeight};
+      },
+    })
+    .catch(() => []);
+  return res
+    .filter(r => r.result && r.result.w > 4 && r.result.h > 4)
+    .map(r => ({frameId: r.frameId, ...r.result}))
+    .slice(0, 8);
+}
+
+async function frameOffset(tabId, fr) {
+  return await execIn(
+    tabId,
+    (href, w, h) => {
+      const D = window.__agyDom;
+      let origin = '';
+      try {
+        origin = new URL(href).origin;
+      } catch {}
+      let best = null;
+      let bestScore = -1;
+      for (const f of D.all('iframe, frame')) {
+        let same = false;
+        try {
+          same = Boolean(f.contentDocument);
+        } catch {}
+        if (same) continue;
+        let score = 0;
+        try {
+          const src = new URL(f.src, location.href);
+          if (src.origin === origin) score += 2;
+          if (href.startsWith(src.href)) score += 1;
+        } catch {}
+        if (Math.abs(f.clientWidth - w) <= 1 && Math.abs(f.clientHeight - h) <= 1) score += 2;
+        if (score > bestScore) {
+          bestScore = score;
+          best = f;
+        }
+      }
+      if (!best) return null;
+      const b = D.box(best);
+      return {x: b.x + best.clientLeft, y: b.y + best.clientTop};
     },
+    [fr.href, fr.w, fr.h],
+  );
+}
+
+async function frameSnapshot(tabId, fr, limit, query) {
+  await chrome.scripting.executeScript({target: {tabId, frameIds: [fr.frameId]}, files: ['dom.js']}).catch(() => {});
+  const res = await chrome.scripting
+    .executeScript({target: {tabId, frameIds: [fr.frameId]}, func: SNAPSHOT_FN, args: [limit, false, query || '']})
+    .catch(() => null);
+  const r = res?.[0]?.result;
+  if (!r) return null;
+  r.elements = r.elements.map(e => ({...e, uid: `f${fr.frameId}:${e.uid}`}));
+  return r;
+}
+
+const hostOf = href => {
+  try {
+    return new URL(href).host;
+  } catch {
+    return href.slice(0, 40);
+  }
+};
+
+async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, query = '', frame = null) {
+  await ensureOverlay(tabId);
+  for (let i = 0; i < 10; i++) {
+    const pending = await execIn(tabId, () => window.__agyDom?.framesPending() || 0).catch(() => 0);
+    if (!pending) break;
+    await sleep(100);
+  }
+  if (frame) {
+    // Controls of one cross-origin iframe (uid "f7" from a snapshot line).
+    const id = Number(String(frame).replace(/^f/, ''));
+    const fr = (await crossOriginFrames(tabId)).find(f => f.frameId === id);
+    if (!fr) throw new Error(`Frame ${frame} not found (take a new snapshot).`);
+    const r = await frameSnapshot(tabId, fr, maxElements, query);
+    if (!r) throw new Error(`Frame ${frame} can't be scripted.`);
+    return {...r, title: `[frame ${hostOf(fr.href)}] ${r.title}`};
+  }
+  const [{result}] = await chrome.scripting.executeScript({
+    target: {tabId},
+    func: SNAPSHOT_FN,
     args: [maxElements, Boolean(viewportOnly), query || ''],
   });
+  // One summary line per cross-origin iframe (keeps snapshots short); a query
+  // also searches inside them.
+  for (const fr of await crossOriginFrames(tabId)) {
+    const r = await frameSnapshot(tabId, fr, query ? maxElements : 200, query);
+    if (!r || !result) continue;
+    if (query) {
+      result.elements.push(...r.elements);
+      result.matches = (result.matches || 0) + (r.matches || 0);
+    } else if (r.elements.length) {
+      result.elements.push({
+        uid: `f${fr.frameId}`,
+        tag: 'iframe',
+        type: '',
+        role: '',
+        label: `${hostOf(fr.href)}${fr.title ? ` - ${fr.title.slice(0, 30)}` : ''}`,
+        href: '',
+        value: '',
+        state: `${r.elements.length}${r.more ? '+' : ''} controls; pilot_snapshot frame=f${fr.frameId}`,
+      });
+    }
+  }
   const dialogs = dialogLog.get(tabId);
   if (dialogs?.length && result) {
     result.dialogs = dialogs;
@@ -522,12 +682,9 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, 
   return result;
 }
 
-async function locateAndAnimate(tabId, {uid, selector, text, x, y, label, clickAnim, markAttr, forInput}) {
-  await ensureOverlay(tabId);
-  const [{result}] = await chrome.scripting.executeScript({
-    target: {tabId},
-    func: async (u, sel, txt, px, py, lbl, doClickAnim, attrName, forInput) => {
+const LOCATE_FN = async (u, sel, txt, px, py, lbl, doClickAnim, attrName, forInput, instant) => {
       const D = window.__agyDom;
+      window.__agyInstant = instant;
       let el = null;
       let point = null;
       if (u) el = D.byUid(u);
@@ -550,7 +707,30 @@ async function locateAndAnimate(tabId, {uid, selector, text, x, y, label, clickA
         point = {x: px, y: py};
         el = D.atPoint(px, py);
       }
-      if (!el && !point) return {found: false};
+      if (!el && !point) {
+        // Offer the closest controls so the model can retry without a new snapshot.
+        const words = String(txt || sel || '').toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 1);
+        let next = window.__agyNextUid || 1;
+        const scored = [];
+        for (const n of D.all(D.INTERACTIVE)) {
+          const b = D.box(n);
+          if (b.width < 2 || b.height < 2) continue;
+          const name = D.label(n).slice(0, 50);
+          if (!name) continue;
+          const lower = name.toLowerCase();
+          const score = words.filter(w => lower.includes(w)).length;
+          if (words.length && !score) continue;
+          let id = n.getAttribute('data-agy-uid');
+          if (!id) {
+            id = `e${next++}`;
+            n.setAttribute('data-agy-uid', id);
+          }
+          scored.push({score, line: `[${id}] ${n.getAttribute('role') || n.tagName.toLowerCase()} "${name}"`});
+        }
+        window.__agyNextUid = next;
+        scored.sort((a, b) => b.score - a.score);
+        return {found: false, near: scored.slice(0, 5).map(x => x.line), stale: Boolean(u)};
+      }
 
       if (el && attrName) {
         D.all(`[${attrName}]`).forEach(n => n.removeAttribute(attrName));
@@ -601,24 +781,82 @@ async function locateAndAnimate(tabId, {uid, selector, text, x, y, label, clickA
         options: tag === 'select' ? Array.from(el.options).slice(0, 40).map(o => o.text.trim()) : undefined,
         checked:
           kind === 'check' ? ('checked' in el ? el.checked : el.getAttribute('aria-checked') === 'true') : undefined,
+        // Likely to load a new page: a real link or a form submit button.
+        nav: (() => {
+          const a = el.closest?.('a[href]');
+          if (a) {
+            const h = a.getAttribute('href') || '';
+            return !h.startsWith('#') && !/^javascript:/i.test(h) && a.target !== '_blank' && !a.hasAttribute('download');
+          }
+          const btn = el.closest?.('button, input[type="submit"], input[type="image"]');
+          return Boolean(btn?.form && (btn.type || 'submit') === 'submit');
+        })(),
       };
-    },
-    args: [
-      uid || null,
-      selector || null,
-      text || null,
-      typeof x === 'number' ? x : null,
-      typeof y === 'number' ? y : null,
-      label || null,
-      Boolean(clickAnim),
-      markAttr || null,
-      Boolean(forInput),
-    ],
-  });
-  if (!result?.found) {
-    throw new Error(
-      `Target element not found (uid=${uid ?? ''}, selector=${selector ?? ''}, text=${text ?? ''}). Run pilot_snapshot first.`,
+    };
+
+function locateArgs({uid, selector, text, x, y, label, clickAnim, markAttr, forInput}, instant) {
+  return [
+    uid || null,
+    selector || null,
+    text || null,
+    typeof x === 'number' ? x : null,
+    typeof y === 'number' ? y : null,
+    label || null,
+    Boolean(clickAnim),
+    markAttr || null,
+    Boolean(forInput),
+    instant,
+  ];
+}
+
+async function locateInFrame(tabId, fr, opts, instant) {
+  await chrome.scripting.executeScript({target: {tabId, frameIds: [fr.frameId]}, files: ['dom.js']}).catch(() => {});
+  const res = await chrome.scripting
+    .executeScript({target: {tabId, frameIds: [fr.frameId]}, func: LOCATE_FN, args: locateArgs(opts, true)})
+    .catch(() => null);
+  const result = res?.[0]?.result;
+  if (!result?.found) return null;
+  const off = await frameOffset(tabId, fr);
+  if (!off) return null;
+  const r = result.rect;
+  result.rect = {x: r.x + off.x, y: r.y + off.y, width: r.width, height: r.height, cx: r.cx + off.x, cy: r.cy + off.y};
+  result.frameId = fr.frameId;
+  if (!instant) {
+    await execIn(tabId, (x, y, l) => window.__agyPilotOverlay?.moveTo(x, y, l, 200), [result.rect.cx, result.rect.cy, result.label]).catch(
+      () => {},
     );
+  }
+  return result;
+}
+
+async function locateAndAnimate(tabId, opts) {
+  const instant = backgroundMode && !recordings.has(tabId);
+  const m = /^f(\d+):(e\d+)$/.exec(opts.uid || '');
+  if (m) {
+    const fr = (await crossOriginFrames(tabId)).find(f => f.frameId === Number(m[1]));
+    const r = fr && (await locateInFrame(tabId, fr, {...opts, uid: m[2]}, instant));
+    if (!r) throw new Error(`Not found: uid ${opts.uid} (the frame changed; take a new snapshot).`);
+    return r;
+  }
+  await ensureOverlay(tabId);
+  const [{result}] = await chrome.scripting.executeScript({
+    target: {tabId},
+    func: LOCATE_FN,
+    args: locateArgs(opts, instant),
+  });
+  if (!result?.found && !opts.uid && (opts.text || opts.selector)) {
+    // Not on the page itself: try cross-origin iframes (card fields, embedded forms).
+    for (const fr of await crossOriginFrames(tabId)) {
+      const r = await locateInFrame(tabId, fr, opts, instant);
+      if (r) return r;
+    }
+  }
+  if (!result?.found) {
+    const {uid, selector, text} = opts;
+    const what = uid ? `uid ${uid}` : selector ? `selector ${selector}` : `text "${text}"`;
+    const hint = uid ? ' (uids reset when the page changes)' : '';
+    const near = result?.near?.length ? ` Closest: ${result.near.join(' | ')}` : ' Run pilot_snapshot.';
+    throw new Error(`Not found: ${what}${hint}.${near}`);
   }
   return result;
 }
@@ -639,9 +877,11 @@ function modBits(mods) {
 const hoverActive = new Set(); // tabs whose pointer was left over a hover target
 
 async function mouseClick(tabId, x, y, {button = 'left', clicks = 1, modifiers = 0} = {}) {
-  // Mouse moves are frame-aligned; a background tab gets few frames, so each
-  // move can stall ~0.7s. Press/release carry the position and are enough.
-  if (!backgroundMode) await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+  // Moves are frame-aligned: on a background tab only send one when frames
+  // are being pumped (after a hover) or the tab is visible.
+  if (!backgroundMode || pumpDepth.has(tabId) || recordings.has(tabId)) {
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+  }
   for (let n = 1; n <= clicks; n++) {
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button, clickCount: n, modifiers});
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button, clickCount: n, modifiers});
@@ -731,10 +971,46 @@ function normalizeUrl(url) {
   return `https://${u}`;
 }
 
-async function settle(tabId, ms = 150) {
-  await sleep(ms);
-  const t = await chrome.tabs.get(tabId).catch(() => null);
-  if (t?.status === 'loading') await waitForTabReady(tabId, 8000);
+// Main-frame navigation state per tab, fed by CDP page events, so actions
+// can wait for the page they caused instead of guessing with sleeps.
+const nav = new Map(); // tabId -> {started, committed, stopped, same}
+const mainFrame = new Map(); // tabId -> frameId
+const navOf = tabId => {
+  if (!nav.has(tabId)) nav.set(tabId, {});
+  return nav.get(tabId);
+};
+function resetNav(tabId) {
+  nav.set(tabId, {});
+}
+
+// After an action: if it started a main-frame navigation, wait for the new
+// page; otherwise return after a short look. likelyNav widens the look for
+// links and submit buttons, whose navigation can start late on hidden tabs.
+async function settle(tabId, likelyNav = false) {
+  const lookUntil = Date.now() + (likelyNav ? 500 : 60);
+  for (;;) {
+    await sleep(25);
+    const n = navOf(tabId);
+    if (n.started || n.committed) break;
+    if (Date.now() >= lookUntil) return;
+  }
+  const end = Date.now() + 10000;
+  const softEnd = Date.now() + 1500;
+  for (;;) {
+    const n = navOf(tabId);
+    if (n.committed) {
+      await waitForTabReady(tabId, Math.max(0, end - Date.now()));
+      return;
+    }
+    // Same-document change, download, or a cancelled navigation.
+    if (n.same || n.stopped) return;
+    if (Date.now() > softEnd) {
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      if (t?.status !== 'loading') return;
+    }
+    if (Date.now() > end) return;
+    await sleep(30);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -803,8 +1079,20 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
       if (e) e.status = p.canceled ? 'canceled' : `failed ${p.errorText}`;
       break;
     }
+    case 'Page.frameRequestedNavigation':
+    case 'Page.frameStartedLoading':
+      if (!mainFrame.has(tabId) || p.frameId === mainFrame.get(tabId)) navOf(tabId).started = true;
+      break;
+    case 'Page.navigatedWithinDocument':
+      if (p.frameId === mainFrame.get(tabId)) navOf(tabId).same = true;
+      break;
+    case 'Page.frameStoppedLoading':
+      if (p.frameId === mainFrame.get(tabId) && navOf(tabId).started && !navOf(tabId).committed) navOf(tabId).stopped = true;
+      break;
     case 'Page.frameNavigated': {
       if (p.frame.parentId) break;
+      mainFrame.set(tabId, p.frame.id);
+      navOf(tabId).committed = true;
       let origin = '';
       try {
         origin = new URL(p.frame.url).origin;
@@ -819,8 +1107,9 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
   }
 });
 
-async function execIn(tabId, func, args = []) {
-  const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func, args});
+async function execIn(tabId, func, args = [], frameId = null) {
+  const target = frameId == null ? {tabId} : {tabId, frameIds: [frameId]};
+  const [{result}] = await chrome.scripting.executeScript({target, func, args});
   return result;
 }
 
@@ -849,6 +1138,35 @@ async function prepTab(tabId) {
 // ---------------------------------------------------------------------------
 const recordings = new Map(); // tabId -> {recId, opts, frames}
 const frameWaiters = new Map(); // tabId -> resolve, for screenshot frame pumping
+const pumpDepth = new Map(); // tabId -> nesting count
+
+// A background tab gets almost no rendering frames, and Chrome ties mouse
+// moves, rAF and captures to frames, so each can stall ~1s. A tiny screencast
+// makes Chrome render the tab continuously while fn runs. A running recording
+// already does this.
+async function withFrames(tabId, fn) {
+  if (!backgroundMode || recordings.has(tabId)) return await fn();
+  const depth = pumpDepth.get(tabId) || 0;
+  pumpDepth.set(tabId, depth + 1);
+  if (depth === 0) {
+    const first = new Promise(r => {
+      frameWaiters.set(tabId, r);
+      setTimeout(r, 600);
+    });
+    await sendCdp(tabId, 'Page.startScreencast', {format: 'jpeg', quality: 1, maxWidth: 32, maxHeight: 32}).catch(() => {});
+    await first;
+    frameWaiters.delete(tabId);
+  }
+  try {
+    return await fn();
+  } finally {
+    const d = (pumpDepth.get(tabId) || 1) - 1;
+    if (d <= 0) {
+      pumpDepth.delete(tabId);
+      await sendCdp(tabId, 'Page.stopScreencast').catch(() => {});
+    } else pumpDepth.set(tabId, d);
+  }
+}
 
 async function startScreencast(tabId, opts) {
   await chrome.debugger.sendCommand({tabId}, 'Page.startScreencast', {
@@ -916,6 +1234,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  const owner = tabOwner.get(tabId);
+  tabOwner.delete(tabId);
+  if (owner && sessionTab.get(owner) === tabId) sessionTab.delete(owner);
+  nav.delete(tabId);
+  mainFrame.delete(tabId);
   const rec = recordings.get(tabId);
   if (!rec) return;
   recordings.delete(tabId);
@@ -1068,17 +1391,7 @@ async function takeScreenshot(tabId, params) {
   // A hidden tab barely produces frames, so a capture can wait seconds for
   // one. A tiny screencast makes Chrome render it right away (a running
   // recording already does this).
-  const pump = backgroundMode && !recordings.has(tabId);
-  if (pump) {
-    const first = new Promise(r => {
-      frameWaiters.set(tabId, r);
-      setTimeout(r, 600);
-    });
-    await sendCdp(tabId, 'Page.startScreencast', {format: 'jpeg', quality: 1, maxWidth: 32, maxHeight: 32}).catch(() => {});
-    await first;
-    frameWaiters.delete(tabId);
-  }
-  try {
+  return await withFrames(tabId, async () => { try {
     const shot = s =>
       sendCdp(tabId, 'Page.captureScreenshot', {
         format,
@@ -1109,35 +1422,39 @@ async function takeScreenshot(tabId, params) {
     }
     return out;
   } finally {
-    if (pump) await sendCdp(tabId, 'Page.stopScreencast').catch(() => {});
     if (params.clean) await setHud(true);
-  }
+  } });
 }
 
 async function dispatchCommand(method, params) {
   if (typeof params.background === 'boolean') backgroundMode = params.background;
+  params.session = params.session || 'default';
+  sessionSeen.set(params.session, Date.now());
   currentMethod = method;
   const groupTitle = params.groupTitle || DEFAULT_GROUP_TITLE;
   const groupColor = params.groupColor || DEFAULT_GROUP_COLOR;
 
   switch (method) {
     case 'ensureGroup': {
-      return await ensureGroup(groupTitle, groupColor, params.initialUrl);
+      return await ensureGroup(groupTitle, groupColor, params.initialUrl, params.session);
     }
     case 'listTabs': {
-      return await listGroupTabs(groupTitle);
+      const info = await listGroupTabs(groupTitle);
+      const mine = sessionTab.get(params.session);
+      info.tabs = info.tabs.map(t => ({...t, current: t.tabId === mine, other: ownedByOther(t.tabId, params.session)}));
+      return info;
     }
     case 'openTab': {
       const groupHasTabs = (await listGroupTabs(groupTitle)).tabs.length > 0;
       if (params.reuse || (params.newTab === false && groupHasTabs)) {
-        const cur = await resolveGroupTab(params.tabId, groupTitle);
+        const cur = await resolveGroupTab(params.tabId, groupTitle, params.session);
         await ensureDebugger(cur.tabId);
         await chrome.tabs.update(cur.tabId, {url: normalizeUrl(params.url), ...focusProps()});
         await waitForTabReady(cur.tabId);
         const snap = await buildPageSnapshot(cur.tabId, 60);
         return {tabId: cur.tabId, snapshot: snap};
       }
-      const tabInfo = await openTab(normalizeUrl(params.url), groupTitle, groupColor, true);
+      const tabInfo = await openTab(normalizeUrl(params.url), groupTitle, groupColor, true, params.session);
       const snap = await buildPageSnapshot(tabInfo.tabId, 60).catch(() => null);
       return {tabInfo, snapshot: snap};
     }
@@ -1151,10 +1468,10 @@ async function dispatchCommand(method, params) {
       if (!match) {
         throw new Error(`Matching tab not found in "${groupTitle}" group.`);
       }
-      return await activateTab(match.tabId, groupTitle);
+      return await activateTab(match.tabId, groupTitle, params.session);
     }
     case 'navigate': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await ensureDebugger(tab.tabId);
       const how = String(params.url || '').trim().toLowerCase();
       if (how === 'back') await chrome.tabs.goBack(tab.tabId);
@@ -1167,12 +1484,13 @@ async function dispatchCommand(method, params) {
       return {tabId: tab.tabId, snapshot: snap};
     }
     case 'snapshot': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
-      return await buildPageSnapshot(tab.tabId, params.maxElements || 80, params.viewportOnly, params.query);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
+      return await buildPageSnapshot(tab.tabId, params.maxElements || 80, params.viewportOnly, params.query, params.frame);
     }
     case 'click': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await prepTab(tab.tabId);
+      resetNav(tab.tabId);
       const targeted = params.uid || params.selector || params.text;
       const button = ['left', 'right', 'middle'].includes(params.button) ? params.button : 'left';
       const clicks = Math.min(Math.max(Number(params.clicks) || 1, 1), 3);
@@ -1193,9 +1511,11 @@ async function dispatchCommand(method, params) {
       const hasDbg = await ensureDebugger(tab.tabId);
       if (hasDbg) {
         if (params.hover) {
-          await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
+          await withFrames(tab.tabId, async () => {
+            await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
+            await sleep(120); // let hover menus open
+          });
           hoverActive.add(tab.tabId);
-          await sleep(250);
         } else {
           if (button === 'right') {
             // Let page menus open but never the native one (it would pop up over the user's work).
@@ -1208,17 +1528,23 @@ async function dispatchCommand(method, params) {
           // Moving the cursor can change the layout (a hover menu closes, a sticky
           // header appears), so re-measure the target after it arrives.
           let pt = {x: loc.rect.cx, y: loc.rect.cy};
-          if (targeted && (hoverActive.has(tab.tabId) || !backgroundMode)) {
-            hoverActive.delete(tab.tabId);
-            await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
-            await sleep(40);
-            const now = await execIn(tab.tabId, () => {
-              const el = window.__agyDom?.one('[data-agy-target="1"]');
-              return el ? window.__agyDom.box(el) : null;
-            }).catch(() => null);
-            if (now && now.width) pt = {x: now.cx, y: now.cy};
-          }
-          await mouseClick(tab.tabId, pt.x, pt.y, {button, clicks, modifiers: modBits(params.modifiers)});
+          const remeasure = targeted && (hoverActive.has(tab.tabId) || !backgroundMode);
+          hoverActive.delete(tab.tabId);
+          const run = async () => {
+            if (remeasure) {
+              await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
+              await sleep(40);
+              const now = await execIn(tab.tabId, () => {
+                const el = window.__agyDom?.one('[data-agy-target="1"]');
+                return el ? window.__agyDom.box(el) : null;
+              }).catch(() => null);
+              if (now && now.width) pt = {x: now.cx, y: now.cy};
+            }
+            await mouseClick(tab.tabId, pt.x, pt.y, {button, clicks, modifiers: modBits(params.modifiers)});
+          };
+          // Pump frames only when a move is needed (after a hover).
+          if (remeasure) await withFrames(tab.tabId, run);
+          else await run();
         }
       } else {
         await execIn(tab.tabId, () => {
@@ -1227,12 +1553,12 @@ async function dispatchCommand(method, params) {
           el?.click?.();
         });
       }
-      await settle(tab.tabId);
+      await settle(tab.tabId, Boolean(loc?.nav));
       const snap = params.withSnapshot === false ? null : await buildPageSnapshot(tab.tabId, 60);
       return {clickedLabel: loc.label, snapshot: snap};
     }
     case 'fill': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await prepTab(tab.tabId);
       const hasDbg = await ensureDebugger(tab.tabId);
       const value = params.value == null ? '' : String(params.value);
@@ -1252,12 +1578,11 @@ async function dispatchCommand(method, params) {
         });
       }
       const kind = loc?.kind || 'focused';
+      const ex = (f, a = []) => execIn(tab.tabId, f, a, loc?.frameId ?? null);
       let typeIt = kind === 'editable' || kind === 'focused' || kind === 'other' || Boolean(params.typing);
 
       if (kind === 'select') {
-        const r = await execIn(
-          tab.tabId,
-          val => {
+        const r = await ex(val => {
             const el = window.__agyDom.one('[data-agy-target="1"]');
             const v = val.trim().toLowerCase();
             const opts = Array.from(el.options);
@@ -1279,13 +1604,11 @@ async function dispatchCommand(method, params) {
         const want = /^(true|on|yes|1|checked|check)$/i.test(value);
         if (loc.checked !== want) {
           if (hasDbg) await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
-          else await execIn(tab.tabId, () => window.__agyDom.one('[data-agy-target="1"]')?.click());
+          else await ex(() => window.__agyDom.one('[data-agy-target="1"]')?.click());
         }
         note = want ? ' (checked)' : ' (unchecked)';
       } else if (kind === 'text' && !typeIt) {
-        const ok = await execIn(
-          tab.tabId,
-          (val, shouldClear) => {
+        const ok = await ex((val, shouldClear) => {
             const el = window.__agyDom.one('[data-agy-target="1"]');
             if (!el) return false;
             el.focus();
@@ -1308,9 +1631,7 @@ async function dispatchCommand(method, params) {
         if (!hasDbg) throw new Error('Typing needs the debugger (close DevTools on this tab).');
         if (loc) {
           await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
-          await execIn(
-            tab.tabId,
-            shouldClear => {
+          await ex(shouldClear => {
               const el = window.__agyDom.one('[data-agy-target="1"]');
               if (!el) return;
               if (document.activeElement !== el && !el.contains(document.activeElement)) el.focus();
@@ -1337,12 +1658,12 @@ async function dispatchCommand(method, params) {
       }
 
       if (params.submit) {
+        resetNav(tab.tabId);
         if (hasDbg) await pressCombo(tab.tabId, 'Enter');
         else {
-          await execIn(tab.tabId, () => window.__agyDom.one('[data-agy-target="1"]')?.form?.requestSubmit?.());
+          await ex(() => window.__agyDom.one('[data-agy-target="1"]')?.form?.requestSubmit?.());
         }
-        await sleep(200);
-        await waitForTabReady(tab.tabId, 8000);
+        await settle(tab.tabId, true);
       }
 
       const fresh = await chrome.tabs.get(tab.tabId);
@@ -1362,7 +1683,7 @@ async function dispatchCommand(method, params) {
       return await dispatchCommand('openTab', {...params, url, newTab: params.newTab ?? false});
     }
     case 'upload': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await prepTab(tab.tabId);
       const loc = await locateAndAnimate(tab.tabId, {
         uid: params.uid,
@@ -1395,7 +1716,7 @@ async function dispatchCommand(method, params) {
       return {filePaths: params.filePaths, dropped: !(loc.tag === 'input' && loc.type === 'file')};
     }
     case 'scroll': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       const px = params.pixels || 600;
       const targeted = params.uid || params.selector || typeof params.x === 'number';
       const dir = params.direction || (targeted ? undefined : 'down');
@@ -1449,14 +1770,15 @@ async function dispatchCommand(method, params) {
       return {direction: dir, label: loc?.label, ...r};
     }
     case 'press': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger to press keys.');
+      resetNav(tab.tabId);
       await pressKeys(tab.tabId, params.key, Math.min(Math.max(Number(params.repeat) || 1, 1), 100));
-      await settle(tab.tabId);
+      await settle(tab.tabId, /enter/i.test(String(params.key)));
       return {key: params.key};
     }
     case 'read': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await ensureOverlay(tab.tabId, 'Reading page content...');
       return await execIn(
         tab.tabId,
@@ -1479,7 +1801,7 @@ async function dispatchCommand(method, params) {
       );
     }
     case 'eval': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger for JS eval.');
       const opts = {returnByValue: true, awaitPromise: true, userGesture: true};
       // REPL mode: statements, const/let and top-level await all work; the last
@@ -1495,11 +1817,11 @@ async function dispatchCommand(method, params) {
       return res.result?.value ?? null;
     }
     case 'screenshot': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       return await takeScreenshot(tab.tabId, params);
     }
     case 'recordStart': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       const res = await recordStart(tab.tabId, params);
       return {...res, url: tab.url, title: tab.title};
     }
@@ -1510,13 +1832,13 @@ async function dispatchCommand(method, params) {
       return {background: backgroundMode};
     }
     case 'drag': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await prepTab(tab.tabId);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger for drag.');
       const where = async (spec, label) => {
         const m = /^\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$/.exec(String(spec));
         if (m) return await locateAndAnimate(tab.tabId, {x: Number(m[1]), y: Number(m[2]), label, clickAnim: false});
-        const isUid = /^e\d+$/.test(String(spec));
+        const isUid = /^(f\d+:)?e\d+$/.test(String(spec));
         return await locateAndAnimate(tab.tabId, {
           uid: isUid ? spec : undefined,
           selector: isUid ? undefined : spec,
@@ -1530,8 +1852,9 @@ async function dispatchCommand(method, params) {
       const from = {x: a.rect.cx, y: a.rect.cy};
       const to = {x: b.rect.cx, y: b.rect.cy};
       dragData.delete(tab.tabId);
+      resetNav(tab.tabId);
       await sendCdp(tab.tabId, 'Input.setInterceptDrags', {enabled: true}).catch(() => {});
-      try {
+      await withFrames(tab.tabId, async () => { try {
         await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...from});
         await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', ...from, button: 'left', buttons: 1, clickCount: 1});
         const steps = 12;
@@ -1556,13 +1879,13 @@ async function dispatchCommand(method, params) {
         await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', ...to, button: 'left', buttons: 0, clickCount: 1});
       } finally {
         await sendCdp(tab.tabId, 'Input.setInterceptDrags', {enabled: false}).catch(() => {});
-      }
+      } });
       await settle(tab.tabId);
       const snap = params.withSnapshot === false ? null : await buildPageSnapshot(tab.tabId, 60);
       return {from: a.label, to: b.label, html5: dragData.has(tab.tabId), snapshot: snap};
     }
     case 'wait': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       const start = Date.now();
       if (!params.text && !params.selector) {
         await sleep(Math.min(params.ms ?? 1000, 30000));
@@ -1594,25 +1917,43 @@ async function dispatchCommand(method, params) {
       }
     }
     case 'viewport': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger.');
       // Emulated per tab: the user's real window is never resized.
+      const size = () => execIn(tab.tabId, () => [innerWidth, innerHeight]).catch(() => null);
+      const before = await size();
+      // A background tab applies the new size on its next frame; until then
+      // the page reports the old one and clicks would aim at stale positions.
+      const settled = async ok =>
+        withFrames(tab.tabId, async () => {
+          for (let end = Date.now() + 1000; Date.now() < end; ) {
+            const now = await size();
+            if (now && ok(now)) return;
+            await sleep(40);
+          }
+        });
       if (params.reset) {
         await sendCdp(tab.tabId, 'Emulation.clearDeviceMetricsOverride');
         await sendCdp(tab.tabId, 'Emulation.setTouchEmulationEnabled', {enabled: false}).catch(() => {});
+        const real = await chrome.tabs.get(tab.tabId);
+        await settled(([w, h]) => Math.abs(w - real.width) <= 1 && Math.abs(h - real.height) <= 1);
         return {reset: true};
       }
+      const w = Math.round(params.width);
+      const h = Math.round(params.height);
       await sendCdp(tab.tabId, 'Emulation.setDeviceMetricsOverride', {
-        width: Math.round(params.width),
-        height: Math.round(params.height),
+        width: w,
+        height: h,
         deviceScaleFactor: params.mobile ? 2 : 0,
         mobile: Boolean(params.mobile),
       });
       await sendCdp(tab.tabId, 'Emulation.setTouchEmulationEnabled', {enabled: Boolean(params.mobile)}).catch(() => {});
-      return {width: params.width, height: params.height, mobile: Boolean(params.mobile)};
+      // Mobile pages without a viewport tag lay out at 980px, so there only wait for a change.
+      await settled(([iw, ih]) => (params.mobile ? iw !== before?.[0] || ih !== before?.[1] : iw === w && ih === h));
+      return {width: w, height: h, mobile: Boolean(params.mobile)};
     }
     case 'logs': {
-      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger.');
       const limit = Math.min(params.limit || 50, 300);
       let re = null;
@@ -1649,11 +1990,33 @@ async function dispatchCommand(method, params) {
       if (params.clear) consoleLog.delete(tab.tabId);
       return {lines, total};
     }
+    case 'downloads': {
+      const recent = () => chrome.downloads.search({orderBy: ['-startTime'], limit: params.limit || 5});
+      if (params.wait) {
+        // Wait for a download started in the last minute (or from now on) to finish.
+        const since = Date.now() - 60000;
+        const deadline = Date.now() + Math.min(params.timeout ?? 60000, 300000);
+        for (;;) {
+          const [d] = await recent();
+          if (d && Date.parse(d.startTime) >= since && d.state !== 'in_progress') break;
+          if (Date.now() > deadline) break;
+          await sleep(300);
+        }
+      }
+      return (await recent()).map(d => ({
+        file: d.filename,
+        url: d.finalUrl || d.url,
+        state: d.state,
+        error: d.error,
+        bytes: d.totalBytes > 0 ? d.totalBytes : d.bytesReceived,
+        started: d.startTime,
+      }));
+    }
     case 'closeTab': {
-      return await closeTab(params.tabId, groupTitle);
+      return await closeTab(params.tabId, groupTitle, params.session);
     }
     case 'closeGroup': {
-      return await closeGroup(groupTitle);
+      return await closeGroup(groupTitle, params.session);
     }
     default:
       throw new Error(`Unknown method: ${method}`);

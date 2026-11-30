@@ -18,10 +18,11 @@ If a tool says the extension is not connected, tell the user to load the `extens
 
 1. `pilot_start` (agent tabs stay behind the user's tabs; `background: false` to watch).
 2. `pilot_open` / `pilot_search` reuse the current agent tab; the result includes the page snapshot.
-3. Find: `pilot_snapshot query="..."` for a few best matches, or a full snapshot once per page.
+3. Find: `pilot_snapshot query="..."` for a few best matches (also searches cross-origin iframes), or a full snapshot once per page. An `[f7] iframe` line is a cross-origin frame: `pilot_snapshot frame=f7` lists its controls as `f7:e3` uids. A "Not found" error lists the closest controls; use one of those.
 4. Act with `pilot_click` (also x,y, right/double click, hover), `pilot_fill` (inputs, editors, selects, checkboxes), `pilot_press` (combos), `pilot_drag`, `pilot_scroll`, `pilot_upload`, or several at once with `pilot_batch`. Each returns a diff.
 5. Check with `pilot_wait text=...`, `pilot_read find=...` or `pilot_screenshot`. Debug with `pilot_logs` and `pilot_eval`.
-6. Clean up with `pilot_close_tab` / `pilot_close_group`.
+6. Downloads: click the link, then `pilot_downloads wait=true` for the saved path.
+7. Clean up with `pilot_close_tab` / `pilot_close_group`. Several agy windows can share one Chrome; each keeps its own tab and never closes another's.
 
 ## Recording and screenshots
 

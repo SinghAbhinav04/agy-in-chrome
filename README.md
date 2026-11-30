@@ -1,39 +1,50 @@
-# Agy in Chrome
+<p align="center"><img src="assets/logo.svg" width="72" alt=""></p>
 
-Lets [Antigravity CLI](https://antigravity.google) (`agy`) use **your own Chrome**: it works in its own blue `Antigravity` tab group next to your tabs, with your logins, and never opens a second browser.
+<h1 align="center">Agy in Chrome</h1>
 
-It works on its own: agent tabs stay behind yours, its clicks and keys go into its tab through the Chrome DevTools Protocol (not your real mouse or keyboard), and you can keep working while it browses, records and takes screenshots.
+<p align="center">
+Let <a href="https://antigravity.google">Antigravity CLI</a> (<code>agy</code>) browse in <b>your own Chrome</b>, in its own tab group, while you keep working.
+</p>
 
-## Features
+---
 
-- **Same browser, own tab group.** Only tabs in the `Antigravity` group can be touched; your other tabs are never navigated or closed.
-- **Standalone by default.** Agent tabs never take focus. Pass `background: false` to `pilot_start` if you want to watch it in the foreground.
-- **Visible cursor.** An animated cursor, element highlight and click ripple are drawn inside the page, so recordings show what the agent did.
-- **Background tab recording.** `pilot_record_start` / `pilot_record_stop` record just the agent tab to an `.mp4` (or `.avi` without ffmpeg). It records Chrome's own render of that tab, not your screen, so switching tabs, covering the window or working elsewhere doesn't affect the video.
-- **Screenshots.** Viewport, full page or a single element. Works while the tab is in the background, saves a file and returns the path. `clean` hides the agent cursor.
-- **No popups.** `alert` / `confirm` / `prompt` / `beforeunload` dialogs in agent tabs are accepted automatically and reported back. The extension has access to all sites, so there's no per-site approval, and the installer can pre-approve the tools in agy.
-- **Fast.** Searches open the results page directly, scrolling is instant, and actions continue as soon as the page is interactive instead of waiting for every image and ad to load.
-- **Lean on tokens.** See [Token usage](#token-usage).
-- **Everything Claude in Chrome does.** See [Compared with Claude in Chrome](#compared-with-claude-in-chrome).
+Agy in Chrome is an agy plugin: a Chrome extension plus a small MCP server. agy gets 25 browser tools: open and search, click, type, fill forms, drag, upload, read pages, debug, take screenshots and record video. All of it happens in a blue **Antigravity** tab group inside the Chrome you already use, with your logins.
 
-## How it works
+Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's tab through the Chrome DevTools Protocol, never through your real mouse or keyboard. You can keep using Chrome, or another app, while agy works, and nothing pops to the front.
 
-```
-agy ──stdio MCP──► server/index.mjs ──ws://127.0.0.1:38945──► extension/background.js (your Chrome)
-                     │  recorder.mjs                              ├─ chrome.tabs / tabGroups   → the "Antigravity" group
-                     │  (frames → mp4/avi)                        ├─ chrome.scripting          → overlay.js cursor + snapshots
-                     ▼                                            └─ chrome.debugger (CDP)     → input, dialogs, screenshots,
-              ~/Videos/agy-in-chrome                                                              screencast frames, focus emulation
-              ~/Pictures/agy-in-chrome
-```
+## Contents
 
-- The first agy session owns the port; other agy sessions forward their calls to it over `POST /rpc`, so several terminals can share one Chrome.
-- **Background rendering:** Chrome normally stops painting hidden tabs. The extension enables CDP `Emulation.setFocusEmulationEnabled` on agent tabs, which keeps them rendering and "focused" while they're behind your tabs. That's what lets clicks, screenshots and recordings run in the background.
-- **Recording:** `Page.startScreencast` streams JPEG frames of the agent tab. The extension caps them at about 2× the output fps (always keeping the newest frame) and sends them over the socket. The server writes them to disk and encodes them with ffmpeg on stop, or with a built-in Motion-JPEG AVI writer if ffmpeg isn't installed.
+- [Highlights](#highlights)
+- [Install](#install)
+- [Using it](#using-it)
+- [Tools](#tools)
+- [Performance and token cost](#performance-and-token-cost)
+- [How it works](#how-it-works)
+- [Configuration](#configuration)
+- [Troubleshooting](#troubleshooting)
+- [Security and privacy](#security-and-privacy)
+- [Development and tests](#development-and-tests)
+- [Limits](#limits)
+
+## Highlights
+
+- **Your browser, not a second one.** No separate Chromium, no remote-debugging flags, no logging in again. agy only touches tabs in its own group; your other tabs are never read, navigated or closed.
+- **Runs in the background.** Clicking, typing, scrolling, screenshots and recording all work while the agent tab is hidden behind yours.
+- **Background screen recording.** `pilot_record_start` / `pilot_record_stop` record only the agent tab, from Chrome's own renderer, to mp4, webm, gif or avi. Switching tabs, covering the window or using another app doesn't affect the video.
+- **Screenshots** of the viewport, the full page, one element or a zoomed region. They're saved to a file, so they cost no tokens unless the model asks to see one.
+- **Lean on tokens.** Snapshots are one line per element, actions return only what changed, and lookups return a few lines. See [the numbers](#performance-and-token-cost).
+- **Handles hard pages:**
+  - closed shadow DOM, same-origin and cross-origin iframes (for example card fields)
+  - rich editors and React-controlled inputs
+  - inner scroll panels, hover menus and right-click menus
+  - HTML5 drag and drop, drop zones, downloads
+  - `alert` / `confirm` / "Leave site?" dialogs, which are accepted automatically and reported
+- **Several agy windows, one Chrome.** Each agy session keeps its own tab and never closes another session's tabs. If the session that owns the connection exits, another one takes over.
+- **Visible cursor.** An animated cursor, highlight and click ripple are drawn in the page, so recordings show what the agent did.
 
 ## Install
 
-Requirements: Node 18+, Google Chrome, `agy`. Optional: `ffmpeg` on PATH for `.mp4` recordings.
+**Requirements:** Node 18 or newer, Google Chrome, and `agy`. Optionally, `ffmpeg` on your PATH for mp4, webm and gif recordings; without it, recordings are saved as `.avi`.
 
 ```bash
 git clone https://github.com/SinghAbhinav04/agy-in-chrome.git
@@ -42,94 +53,204 @@ node scripts/install.mjs --allow-tools
 ```
 
 The installer:
-- installs the server dependencies;
-- links the plugin into `~/.gemini/config/plugins/agy-in-chrome` (use `--copy` to copy instead);
-- writes `mcp_config.json`;
-- with `--allow-tools`, adds this plugin's tools (and only these) to agy's `permissions.allow`, after backing up `settings.json`;
-- with `--disable-old`, disables the older `agy-chrome-pilot` plugin.
 
-Then, once:
-1. In Chrome open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the `extension` folder.
-2. Restart `agy`. The extension icon shows a blue **ON** badge when connected.
+| Step | What happens |
+|---|---|
+| Server dependencies | `npm install` in `server/` |
+| Plugin | Linked into `~/.gemini/config/plugins/agy-in-chrome` (`--copy` copies it instead) |
+| `mcp_config.json` | Written with absolute paths for your machine |
+| `--allow-tools` | Adds this plugin's tools (only these) to agy's `permissions.allow`, so agy doesn't ask before each browser step. `settings.json` is backed up first. |
+| `--disable-old` | Disables the older `agy-chrome-pilot` plugin, if you had it |
 
-While an agent tab is controlled, Chrome shows a "started debugging this browser" bar. That bar comes from Chrome's `chrome.debugger` API and the extension can't hide it.
+Then load the extension once:
+
+1. Open `chrome://extensions` and turn on **Developer mode** (top right).
+2. Click **Load unpacked** and pick the `extension` folder of this repo.
+3. Restart `agy`. The extension icon shows a blue **ON** badge once agy is connected, and **…** while agy isn't running.
+
+> If you used the older *Agy Chrome Pilot* extension, remove it first. Two extensions fighting over the same port cause connection errors.
+
+**Updating:** run `git pull`, then click the reload icon on the extension's card in `chrome://extensions` and restart agy.
+
+## Using it
+
+Just ask agy. For example:
+
+```text
+> find the cheapest 1TB NVMe on amazon.in and add it to the cart
+> open my GitHub notifications and summarise the unread ones
+> fill this form with the details from notes.txt and stop before submitting
+> record yourself signing up on localhost:3000 and give me the video
+> why is the checkout page on staging throwing an error? check the console and network
+```
+
+agy starts with `pilot_start`, works in the Antigravity group, and tells you where it saved files:
+
+| Output | Default folder |
+|---|---|
+| Screenshots | `~/Pictures/agy-in-chrome` |
+| Recordings | `~/Videos/agy-in-chrome` |
+| Downloads | Your normal Chrome download folder (`pilot_downloads` returns the path) |
+
+To watch agy work in the foreground instead, ask it to start with `background: false`, or set `AGY_PILOT_BACKGROUND=0`.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `pilot_start` | Connect to your Chrome and prepare the tab group (`background` defaults to true) |
-| `pilot_tabs` | List agent tabs and running recordings |
-| `pilot_open` | Open a URL in the current agent tab (`newTab` for another) |
-| `pilot_search` | DuckDuckGo / Google / Bing results page directly |
-| `pilot_navigate` | URL, or `back` / `forward` / `reload` |
-| `pilot_select_tab` / `pilot_close_tab` / `pilot_close_group` | Tab control |
-| `pilot_snapshot` | Interactive elements as `[uid]` lines with state (checked, expanded...). `query="login button"` returns only the best matches. Sees shadow DOM (open and closed) and same-origin iframes |
-| `pilot_click` | uid / text / selector, or `x,y` from a screenshot. `button` right/middle, `clicks` 2-3, `modifiers`, `hover` |
-| `pilot_fill` | Text inputs, rich editors (Slack, Notion, Docs), selects by option text, checkboxes/radios. Falls back to real typing when a site rejects scripted values. No target = type into the focused element |
+| **Session and tabs** | |
+| `pilot_start` | Connect to Chrome and prepare the tab group (`background` defaults to true) |
+| `pilot_tabs` | List agent tabs (yours marked `*`, another agy session's tabs marked) and running recordings |
+| `pilot_open` | Open a URL in the current agent tab, or `newTab: true`. Returns the page snapshot |
+| `pilot_search` | Opens the DuckDuckGo, Google or Bing results page directly |
+| `pilot_navigate` | A URL, or `back` / `forward` / `reload` |
+| `pilot_select_tab` · `pilot_close_tab` · `pilot_close_group` | Tab control. Never closes another session's tabs |
+| **Reading the page** | |
+| `pilot_snapshot` | Interactive elements as `[uid]` lines with state (checked, expanded, selected…). `query="login button"` returns only the best matches. `frame=f7` lists a cross-origin iframe |
+| `pilot_read` | Main article text first (`all` for the whole page), one element (`uid`), or only lines matching `find` |
+| `pilot_logs` | Console messages (`onlyErrors`) or network requests (`kind: "network"`), filtered by `pattern` |
+| `pilot_eval` | JavaScript with statements and top-level `await` |
+| **Acting** | |
+| `pilot_click` | By uid, text or selector, or `x,y` from a screenshot. `button` right/middle, `clicks` 2–3, `modifiers`, `hover`. Waits for the new page when the click navigates |
+| `pilot_fill` | Text inputs, rich editors (Slack, Notion, Docs), selects by option text, checkboxes and radios. Falls back to real typing when a site rejects scripted values. With no target, types into the focused element |
 | `pilot_press` | Keys, combos and sequences: `"ctrl+a Backspace"`, `"ArrowDown"`, `repeat` |
 | `pilot_drag` | Sliders, sortable lists, HTML5 drag and drop, canvas |
-| `pilot_scroll` | Page, or the panel under an element / point (Gmail, chat panes); `uid` alone scrolls it into view |
+| `pilot_scroll` | The page, or the panel under an element or point (Gmail, chat panes). `uid` alone scrolls that element into view |
 | `pilot_upload` | Files into `<input type=file>`, or dropped onto a drop zone |
-| `pilot_wait` | Until text/selector appears or disappears, instead of fixed sleeps |
-| `pilot_read` | Main article text first (`all` for the whole page), one element (`uid`), or only lines matching `find` |
-| `pilot_eval` | JavaScript with statements and top-level `await` |
-| `pilot_logs` | Console messages (`onlyErrors`) or network requests (`kind: "network"`), filtered by `pattern` |
-| `pilot_viewport` | Emulate a screen size / mobile in the agent tab only; your window is never resized |
-| `pilot_screenshot` | Viewport, `fullPage`, one element (`uid`) or a zoomed `region`; `clean`, `png`, `inline` (with click coordinates) |
-| `pilot_record_start` / `pilot_record_stop` | Background video recording of an agent tab: mp4, webm, gif or avi |
-| `pilot_batch` | Several actions (click, hover, fill, press, scroll, navigate, wait, drag) in one call, one diff at the end |
+| `pilot_wait` | Until text or a selector appears or disappears, instead of fixed sleeps |
+| `pilot_downloads` | Recent downloads with saved file paths. `wait: true` waits for the current one to finish |
+| `pilot_batch` | Several actions (click, hover, fill, press, scroll, navigate, wait, drag) in one call, with one diff at the end |
+| **Emulation and capture** | |
+| `pilot_viewport` | Emulate a screen size or a mobile device in the agent tab only. Your window is never resized |
+| `pilot_screenshot` | Viewport, `fullPage`, one element (`uid`) or a zoomed `region`. Options: `clean` (no cursor), `png`, `inline` (returns the image plus click coordinates) |
+| `pilot_record_start` · `pilot_record_stop` | Background video recording of an agent tab: mp4, webm, gif or avi |
 
-## Compared with Claude in Chrome
+## Performance and token cost
 
-Everything Claude in Chrome's tools do is covered (coordinate clicks, hover, drag, key combos, `find`, form input, page text, console, network, resize, zoom, file upload, JavaScript, batching, GIF). On top of that:
+Measured with `node tests/bench.mjs` on Hacker News (`/newest`), with the agent tab in the background and another tab in front. Times are medians of 3 runs. Tokens are the size of what the tool returns to the model: text/4, plus about w×h/750 for images.
 
-- **Works in the background.** Clicks, typing, screenshots and recording all go to the agent tab while you use other tabs. Nothing comes to the front.
-- **Real video,** not only GIFs: mp4/webm with the agent's cursor, recorded from Chrome's own renderer of the tab.
-- **Diff results.** Actions return only what changed on the page, not a new screenshot or tree.
-- **Closed shadow DOM, iframes, inner scroll panels and drop zones** are handled.
-- **No per-site approval.** Dialogs (`alert`, `confirm`, "Leave site?") are accepted automatically and reported.
-- **Viewport emulation is per tab,** so it never resizes your window.
+| Step | Agy in Chrome | Claude in Chrome |
+|---|---|---|
+| Open a page | **0.35 s**, returns a 60-element snapshot (~890 tokens) | 1.3 s |
+| Click a link that navigates | **0.47 s**, returns a diff (~25 tokens) | 1.5 s |
+| Scroll | **0.08 s**, 7 tokens | 0.8 s, plus a screenshot (~1.5k tokens) |
+| Screenshot | 0.15 s, saved to a file (**25 tokens**); inline ~860 tokens | 0.13 s, always inline (~1.5k tokens) |
+| Full element list | ~3.2k tokens for 200 elements; ~890 for the default 60 | ~3.7k tokens (`read_page`) |
+| Find an element | **~27 tokens** (`query=`) | ~250 tokens (`find`) |
+| Page text | ~1k tokens, or **~170** with `find=` | ~850 tokens |
+| Network log | Includes requests from the page load | Starts empty until the first call |
+| Tool definitions | 25 tools, ~2.5k tokens | ~5k tokens (estimate) |
+| Your own tab while it works | Stays in front | The agent's tab comes to the front |
 
-Not covered: driving several Chrome profiles or browsers at once (agy uses the Chrome the extension is loaded in), and cross-origin iframes. Chrome only lets an extension see into those through separate frame scripts, so they show up as one `iframe` element; click them by `x,y`.
+The Claude in Chrome numbers came from running the same steps once by hand in the same browser, so treat them as indicative. Hovering on a background tab is the slowest action here, at about 0.7 s, because Chrome only delivers mouse moves with a rendered frame.
 
-## Token usage
-
-Most of the cost of browser agents is page state sent back to the model. This module keeps it small:
+### Where the token savings come from
 
 | Where tokens go | What Agy in Chrome does |
 |---|---|
-| Tool schemas (sent every turn) | Short descriptions; rarely changed settings moved to env vars; the SDK's per-tool `$schema` URL is stripped. 24 tools in ~9.7k chars. |
-| Page snapshots | One short line per element (`[e12] a "Pricing" ->/pricing`), same-origin links shortened to paths, labels capped at 60 chars, default 60 elements, `viewportOnly` option. |
-| After every action | **Diff instead of full snapshot.** uids stay stable on a page, so a click returns only changed and new elements, or `(no visible change)`. `fill` returns nothing by default. |
-| Round trips | `pilot_batch` runs a known sequence (fill → fill → click) in one call with one diff at the end. |
-| Finding things | `pilot_snapshot query="checkout button"` returns ~3 lines instead of a 60-line snapshot. |
-| Reading pages | Main article first; `pilot_read find="price,plan"` returns matching lines instead of 8k chars of page text. |
-| Waiting | `pilot_wait text=...` returns as soon as it appears, so there are no screenshot-and-retry loops. |
-| Images | Screenshots are saved to disk and only the path is returned. `inline: true` sends a ≤1024px JPEG only when the model needs to look; `region` zooms into a small area instead of sending the whole screen. |
-| Video | Recording never goes through the model; you get a file path and a one-line summary. |
+| Tool definitions (sent every turn) | Short descriptions, rarely used settings moved to env vars, and the SDK's per-tool `$schema` URL stripped |
+| Page snapshots | One short line per element (`[e12] a "Pricing" ->/pricing`), same-site links as paths, labels capped at 60 chars, 60 elements by default. Cross-origin iframes are summarised in one line |
+| After each action | **A diff, not a new snapshot.** uids stay stable on a page, so a click returns only changed and new elements, or `(no visible change)` |
+| Missed targets | "Not found" errors list the 5 closest controls with uids, so the model can retry without a new snapshot |
+| Round trips | `pilot_batch` runs a known sequence (fill → fill → click) in one call |
+| Finding and reading | `query=` and `find=` return matching lines only |
+| Waiting | `pilot_wait` returns as soon as something appears, so there are no screenshot-and-retry loops |
+| Images | Screenshots go to disk; `inline` sends a ≤1024 px JPEG only when the model needs to look; `region` zooms into part of the page |
+| Video | Recordings never pass through the model; you get a path and a one-line summary |
 
-## Configuration (env vars in `mcp_config.json`)
+## How it works
 
-| Variable | Default |
+```
+agy ──stdio (MCP)──► server/index.mjs ──ws://127.0.0.1:38945──► extension/background.js (your Chrome)
+                      │  recorder.mjs                              ├─ chrome.tabs / tabGroups → the "Antigravity" group
+                      │  frames → ffmpeg / avi                     ├─ chrome.scripting        → dom.js, overlay.js (snapshots, cursor)
+                      ▼                                            ├─ chrome.debugger (CDP)   → input, dialogs, screenshots, screencast
+               ~/Videos, ~/Pictures                                └─ chrome.downloads        → saved file paths
+```
+
+- **Bridge.** The first agy session listens on `127.0.0.1:38945` and the extension connects to it. Other agy sessions send their calls to that one over HTTP. Each call carries a session id, so every session keeps its own current tab.
+- **Background tabs.** Chrome normally stops rendering hidden tabs. The extension turns on CDP focus emulation for agent tabs, so they keep running as if focused. Mouse moves, captures and some layout updates still wait for a rendered frame on a hidden tab. For those steps the extension briefly runs a tiny 32 px screencast, which makes Chrome render the tab on demand.
+- **Input.** Clicks and keys are trusted CDP input events (`Input.dispatchMouseEvent`, `insertText`, drag interception), so sites treat them like real user input. Your real cursor is never involved.
+- **Finding elements.** `dom.js` walks open and closed shadow roots and same-origin iframes, and computes accessible names. Cross-origin iframes are scripted per frame, and their controls get uids like `f7:e3`.
+- **Waiting.** After an action, the extension follows the main frame's navigation events (requested, committed, stopped). It waits for the new page only when one is actually loading.
+- **Recording.** `Page.startScreencast` streams JPEG frames of the agent tab. The server writes them to disk and encodes them on stop: mp4/webm with ffmpeg, gif with a generated palette, or a built-in Motion-JPEG AVI writer without ffmpeg.
+
+## Configuration
+
+Set these in the `env` block of `mcp_config.json`:
+
+| Variable | Default | |
+|---|---|---|
+| `AGY_PILOT_GROUP` / `AGY_PILOT_COLOR` | `Antigravity` / `blue` | Tab group name and colour |
+| `AGY_PILOT_BACKGROUND` | `1` | `0` brings agent tabs to the front |
+| `AGY_PILOT_PORT` | `38945` | Also change `BRIDGE_PORT` in `extension/background.js` |
+| `AGY_PILOT_OUTPUT_DIR` | unset | One folder for screenshots and recordings |
+| `AGY_PILOT_REC_WIDTH` / `AGY_PILOT_REC_QUALITY` / `AGY_PILOT_REC_BADGE` | `1280` / `70` / `1` | Recording size, JPEG quality, REC badge |
+| `AGY_PILOT_KEEP_FRAMES` | `0` | Keep raw frames after encoding |
+| `AGY_FFMPEG` | `ffmpeg` on PATH | Path to ffmpeg |
+| `AGY_CHROME_BROWSER_URL` | unset | Optional remote-debugging fallback |
+
+## Troubleshooting
+
+| Symptom | Fix |
 |---|---|
-| `AGY_PILOT_GROUP` / `AGY_PILOT_COLOR` | `Antigravity` / `blue` |
-| `AGY_PILOT_PORT` | `38945` (change `BRIDGE_PORT` in `extension/background.js` to match) |
-| `AGY_PILOT_BACKGROUND` | `1`; set `0` to bring agent tabs to the front |
-| `AGY_PILOT_OUTPUT_DIR` | unset: `~/Videos/agy-in-chrome` and `~/Pictures/agy-in-chrome` |
-| `AGY_PILOT_REC_WIDTH` / `AGY_PILOT_REC_QUALITY` / `AGY_PILOT_REC_BADGE` | `1280` / `70` / `1` |
-| `AGY_PILOT_KEEP_FRAMES` | `0` |
-| `AGY_FFMPEG` | `ffmpeg` on PATH |
-| `AGY_CHROME_BROWSER_URL` | Optional remote-debugging fallback |
+| Badge shows **…** / "extension is not connected" | Start or restart agy. Click the extension icon to retry right away (it backs off up to 15 s while agy is closed) |
+| Errors page lists `WebSocket ... ERR_CONNECTION_REFUSED` | These come from an older version or from the old *Agy Chrome Pilot* extension. Remove the old extension, reload this one and press **Clear all**. The current version checks `/health` first and logs nothing while agy is closed |
+| A bar saying *"Agy in Chrome" started debugging this browser* | Chrome shows it whenever an extension uses `chrome.debugger`, and extensions can't hide it. It goes away when the agent tabs close |
+| Clicks or typing fail on one tab | DevTools is open on that agent tab. Close DevTools; only one debugger can attach |
+| agy asks permission for every browser step | Re-run `node scripts/install.mjs --allow-tools` |
+| Recording saved as `.avi` | ffmpeg isn't on PATH. Install it or set `AGY_FFMPEG` |
+| Port 38945 is taken by something else | Set `AGY_PILOT_PORT` and change `BRIDGE_PORT` in `extension/background.js` to match, then reload the extension |
+| Nothing happens on `chrome://` pages or the Web Store | Chrome blocks extensions there |
+
+## Security and privacy
+
+- **Everything stays on your machine.** The server listens only on `127.0.0.1`. There is no telemetry and no cloud service.
+- **Web pages can't use the bridge.** Only a `chrome-extension://` origin may open the WebSocket. HTTP calls that carry a web origin are rejected, and `/rpc` only accepts JSON, so a site can't drive your browser with a cross-site request. The test suite checks this from a real page.
+- **Scope.** agy only acts on tabs in its own group. The extension needs `<all_urls>` and `debugger` to work on any site in those tabs, `tabs`/`tabGroups` to manage the group, and `downloads` to report saved paths.
+- **Not changed for you:** camera, microphone, location and notification permissions. Granting them would apply to your whole browser, not just agent tabs.
+- Anything agy reads goes to the model you run agy with, so the usual care applies with sensitive pages.
+
+## Development and tests
+
+```bash
+cd server
+npm test        # 55 checks against local test pages (no internet needed)
+npm run bench   # speed and token cost on news.ycombinator.com
+```
+
+The tests never touch your Chrome profile or a running agy. They start a throwaway Chrome profile in an off-screen window, load a copy of the extension pointed at test ports (38999/38998), and talk to the MCP server over stdio exactly as agy does. Set `CHROME_PATH` if Chrome isn't in a standard location.
+
+The suite covers:
+
+- shadow DOM and same-origin/cross-origin iframes
+- selects, checkboxes, controlled inputs and editors
+- key combos, hover, right-click and double click
+- slider and HTML5 drag, drop-zone upload, downloads
+- logs, `wait`, screenshots, viewport, inner scroll panels
+- navigation after a click, `batch`
+- two agy sessions sharing a browser, with takeover when one exits
+- bridge security checks
+- gif recording, and checking that your own tab stayed in front
+
+```
+extension/   manifest, background.js (bridge, tabs, CDP), dom.js (deep DOM helpers), overlay.js (cursor)
+server/      index.mjs (MCP tools, bridge server), recorder.mjs (frames → video)
+rules/       AGENTS.md – rules agy loads with the plugin
+skills/      agy-in-chrome/SKILL.md – the browsing skill
+scripts/     install.mjs
+tests/       harness.mjs, suite.mjs, bench.mjs
+```
 
 ## Limits
 
-- `chrome://` pages and the Chrome Web Store can't be scripted by extensions.
-- If DevTools is already open on an agent tab, CDP features (trusted clicks, typing, recording, dialogs, logs) can't attach to it.
-- Cross-origin iframes (e.g. embedded payment or captcha frames) appear as a single `iframe` element; interact with them by `x,y`.
-- Console capture (`console.*`) starts the first time `pilot_logs` reads the console on a tab (earlier messages are replayed). It is not on from the start, because some bot checks detect it.
-- Site permissions such as camera, microphone, location and notifications are not granted automatically. Doing that would change them for your whole browser, not just agent tabs.
+- Only frames directly inside the page are handled as cross-origin iframes; deeper nesting, and frames inside closed shadow roots, can still be clicked by `x,y` from a screenshot.
+- Hover and drag on background tabs take 0.4–0.7 s, because Chrome ties mouse moves to rendered frames.
+- One Chrome profile at a time: agy uses the profile the extension is loaded in.
+- Console capture starts the first time `pilot_logs` reads the console on a tab (earlier messages are replayed). It isn't on from the start, because some bot checks detect it.
+- Response bodies aren't captured in the network log; use `pilot_eval` with `fetch` when you need data.
+- Native date and colour pickers aren't driven. Set the input with `pilot_fill` (for example `2026-12-01`) instead.
 
 ## License
 
-MIT
+[MIT](LICENSE)

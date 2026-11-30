@@ -236,7 +236,7 @@
       };
       // Background tab: nobody sees the animation, rAF doesn't run and timers are
       // throttled to ~1s, so jump straight to the target instead of waiting.
-      if (document.visibilityState === 'hidden') {
+      if (window.__agyInstant || document.visibilityState === 'hidden') {
         finish();
         return;
       }
