@@ -1,7 +1,7 @@
 // Speed and token cost of common steps on a real site (needs internet).
 // Run: node tests/bench.mjs [runs=3]
 // Tokens = text chars / 4 + image (w*h/750). Times are medians over the runs.
-import {setup} from './harness.mjs';
+import {REAL, setup} from './harness.mjs';
 
 const RUNS = Number(process.argv[2] || 3);
 
@@ -40,9 +40,9 @@ const t = await setup({port: 38998, name: 'bench'});
 const results = new Map(STEPS.map(([l]) => [l, {ms: [], tokens: 0, err: false}]));
 let ok = false;
 try {
-  await t.userPage.goto('about:blank');
+  if (!REAL) await t.userPage.goto('about:blank');
   await t.tool('pilot_start', {initialUrl: 'https://news.ycombinator.com'}, {quiet: true});
-  await t.userPage.bringToFront();
+  if (!REAL) await t.userPage.bringToFront();
   for (let run = 0; run < RUNS; run++) {
     for (const [label, name, args] of STEPS) {
       const t0 = Date.now();
@@ -68,8 +68,10 @@ try {
     console.log(`| ${label} | ${median(row.ms)} ms | ${row.tokens}${row.err ? ' (error)' : ''} |`);
   }
   console.log(`\nTool schema: ${tools.result.tools.length} tools, ${schemaChars} chars (~${Math.round(schemaChars / 4)} tokens)`);
-  const vis = await t.userPage.evaluate(() => document.visibilityState);
-  console.log(`Your tab stayed in front the whole time: ${vis === 'visible'}`);
+  if (!REAL) {
+    const vis = await t.userPage.evaluate(() => document.visibilityState);
+    console.log(`Your tab stayed in front the whole time: ${vis === 'visible'}`);
+  }
   ok = true;
 } finally {
   await t.finish();

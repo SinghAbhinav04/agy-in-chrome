@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import {setup} from './harness.mjs';
+import {REAL, setup} from './harness.mjs';
 
 const WEB = 38990;
 const PAY = 38991; // second port = a cross-origin iframe
@@ -113,9 +113,10 @@ const until = async (fn, ms = 3000) => {
 let ok = false;
 let other = null;
 try {
-  await userPage.goto('about:blank');
-  await tool('pilot_start', {initialUrl: `${BASE}/`});
-  await userPage.bringToFront();
+  if (!REAL) await userPage.goto('about:blank');
+  const started = await tool('pilot_start', {initialUrl: `${BASE}/`});
+  if (REAL) console.log(started.txt.split(/\n/)[0]);
+  if (!REAL) await userPage.bringToFront();
 
   // --- reading
   const s = await tool('pilot_snapshot', {});
@@ -187,6 +188,9 @@ try {
   await tool('pilot_click', {text: 'Download report', snapshot: 'none'});
   const dl = await tool('pilot_downloads', {wait: true, timeout: 10000});
   check('download reported with saved path', /complete .*report.*\.txt/.test(dl.txt), dl.txt.split('\n')[0]);
+  // In your own Chrome, remove the test file from your downloads folder again.
+  const saved = /^complete (.*report[^\\/]*\.txt) /m.exec(dl.txt)?.[1];
+  if (REAL && saved && fs.existsSync(saved)) fs.rmSync(saved);
 
   // --- page data
   check('eval REPL with const + await', (await ev("const a = await fetch('/api/items').then(r => r.json()); a.items.length")) === 3);
@@ -278,10 +282,25 @@ try {
   await new Promise(r => setTimeout(r, 1500));
   const g = await tool('pilot_record_stop');
   check('gif recording', /suite\.gif/.test(g.txt));
-  check("user's own tab stayed in front", (await userPage.evaluate(() => document.visibilityState)) === 'visible');
+  if (!REAL) check("user's own tab stayed in front", (await userPage.evaluate(() => document.visibilityState)) === 'visible');
 
   // --- the agy window that owns the bridge closes: the other one takes over
-  await step('takeover', async () => {
+  await step('exit with agy', async () => {
+    const {spawn} = await import('node:child_process');
+    const p = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'server', 'index.mjs')], {
+      env: {...process.env, AGY_PILOT_PORT: '38997'},
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    await new Promise(r => setTimeout(r, 1200));
+    p.stdin.end();
+    const code = await new Promise(r => {
+      p.on('exit', c => r(c));
+      setTimeout(() => (p.kill(), r('still running')), 4000);
+    });
+    check('server exits when agy closes it (frees the port)', code === 0, String(code));
+  });
+
+  if (!REAL) await step('takeover', async () => {
     t.kill();
     const after = await other.tool('pilot_open', {url: `${BASE}/app`, newTab: true});
     check('second session takes over the bridge when the first exits', !after.error && /tab \d+/.test(after.txt), after.txt.slice(0, 80));

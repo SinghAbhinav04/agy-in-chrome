@@ -3,6 +3,8 @@
 //   node scripts/install.mjs            link ~/.gemini/config/plugins/agy-in-chrome -> this repo
 //   node scripts/install.mjs --copy     copy the plugin files instead of linking
 //   node scripts/install.mjs --disable-old   also disable the older "agy-chrome-pilot" plugin
+//   node scripts/install.mjs --allow-tools   pre-approve only this plugin's tools in agy
+//   node scripts/install.mjs --uninstall     remove the plugin and those approvals
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +19,44 @@ const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
 function step(msg) {
   console.log(`\n> ${msg}`);
+}
+
+const SETTINGS = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+const TOOL_PREFIX = 'mcp(agy-in-chrome_agy-in-chrome/';
+
+function readSettings() {
+  const raw = fs.existsSync(SETTINGS) ? fs.readFileSync(SETTINGS, 'utf8').replace(/^﻿/, '') : '{}';
+  return JSON.parse(raw || '{}');
+}
+
+function writeSettings(settings) {
+  fs.mkdirSync(path.dirname(SETTINGS), {recursive: true});
+  if (fs.existsSync(SETTINGS)) fs.copyFileSync(SETTINGS, `${SETTINGS}.bak`);
+  fs.writeFileSync(SETTINGS, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+if (args.has('--uninstall')) {
+  if (fs.existsSync(TARGET)) {
+    // A link only points at this repo: remove the link, never the repo.
+    if (fs.lstatSync(TARGET).isSymbolicLink()) fs.unlinkSync(TARGET);
+    else fs.rmSync(TARGET, {recursive: true, force: true});
+    step(`Removed ${TARGET}`);
+  }
+  if (fs.existsSync(SETTINGS)) {
+    const settings = readSettings();
+    const allow = settings.permissions?.allow || [];
+    const kept = allow.filter(e => !String(e).startsWith(TOOL_PREFIX));
+    if (kept.length !== allow.length) {
+      settings.permissions.allow = kept;
+      writeSettings(settings);
+      step(`Removed ${allow.length - kept.length} tool approval(s) from ${SETTINGS} (backup: settings.json.bak)`);
+    }
+  }
+  console.log(`
+Done. Also remove the extension: chrome://extensions > Agy in Chrome > Remove, then restart agy.
+This folder (${ROOT}) can now be deleted.
+`);
+  process.exit(0);
 }
 
 step('Installing server dependencies');
@@ -74,20 +114,16 @@ if (fs.existsSync(old)) {
 // --allow-tools: pre-approve this plugin's tools in agy so it never asks
 // "allow?" for them. Only these tools are added; nothing else changes.
 if (args.has('--allow-tools')) {
-  const settingsPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
-  const raw = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, 'utf8').replace(/^﻿/, '') : '{}';
-  const settings = JSON.parse(raw || '{}');
+  const settings = readSettings();
   const src = fs.readFileSync(path.join(ROOT, 'server', 'index.mjs'), 'utf8');
   const tools = [...src.matchAll(/registerTool\(\s*'([\w-]+)'/g)].map(m => m[1]);
-  const entries = tools.map(t => `mcp(agy-in-chrome_agy-in-chrome/${t})`);
   settings.permissions ??= {};
   const allow = new Set(settings.permissions.allow || []);
   const before = allow.size;
-  entries.forEach(e => allow.add(e));
+  tools.forEach(t => allow.add(`${TOOL_PREFIX}${t})`));
   settings.permissions.allow = [...allow];
-  fs.copyFileSync(settingsPath, `${settingsPath}.bak`);
-  fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
-  step(`Pre-approved ${allow.size - before} agy-in-chrome tool(s) in ${settingsPath} (backup: settings.json.bak)`);
+  writeSettings(settings);
+  step(`Pre-approved ${allow.size - before} agy-in-chrome tool(s) in ${SETTINGS} (backup: settings.json.bak)`);
 }
 
 const ff = spawnSync('ffmpeg -hide_banner -version', {stdio: 'ignore', shell: true});

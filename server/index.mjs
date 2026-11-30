@@ -431,7 +431,7 @@ function saveImage(base64, format, name) {
 // MCP tools. Descriptions are kept short on purpose: every tool schema is sent
 // to the model on every turn.
 // ---------------------------------------------------------------------------
-const server = new McpServer({name: 'agy-in-chrome', version: '2.2.0'});
+const server = new McpServer({name: 'agy-in-chrome', version: '2.2.1'});
 
 server.registerTool(
   'pilot_start',
@@ -990,3 +990,7 @@ if (listTools) {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+
+// agy closes stdin when it exits. Exit with it, or this process would keep
+// holding the bridge port with nobody attached.
+for (const ev of ['end', 'close']) process.stdin.on(ev, () => process.exit(0));

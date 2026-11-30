@@ -27,7 +27,13 @@ function findChrome() {
   return found;
 }
 
+// REAL=1 runs against your own Chrome, where the extension is already loaded
+// on the normal port. Agent tabs open in the background of your Antigravity
+// group; close agy first so the test server can own the port.
+export const REAL = process.env.REAL === '1';
+
 export async function setup({port = 38999, name = 'test', visible = false} = {}) {
+  if (REAL) port = Number(process.env.AGY_PILOT_PORT || 38945);
   const work = path.join(os.tmpdir(), 'agy-in-chrome-tests', name);
   fs.rmSync(work, {recursive: true, force: true});
   const extDir = path.join(work, 'ext');
@@ -89,6 +95,23 @@ export async function setup({port = 38999, name = 'test', visible = false} = {})
 
   const main = spawnServer();
   await main.ready;
+  const checks = [];
+  const check = (label, ok, extra = '') => {
+    checks.push([label, Boolean(ok)]);
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${label}${extra ? `  ${extra}` : ''}`);
+  };
+  if (REAL) {
+    async function finish() {
+      const failed = checks.filter(c => !c[1]).map(c => c[0]);
+      if (checks.length) console.log(`
+${checks.length - failed.length}/${checks.length} passed${failed.length ? `
+FAILED: ${failed.join('; ')}` : ''}`);
+      await main.tool('pilot_close_group', {}, {quiet: true}).catch(() => {});
+      for (const s of servers) s.kill();
+      return failed.length === 0;
+    }
+    return {...main, spawnServer, browser: null, userPage: null, outDir, port, check, finish};
+  }
   const browser = await puppeteer.launch({
     executablePath: findChrome(),
     headless: false,
@@ -104,12 +127,6 @@ export async function setup({port = 38999, name = 'test', visible = false} = {})
     ],
   });
   const [userPage] = await browser.pages();
-
-  const checks = [];
-  const check = (label, ok, extra = '') => {
-    checks.push([label, Boolean(ok)]);
-    console.log(`${ok ? 'PASS' : 'FAIL'} ${label}${extra ? `  ${extra}` : ''}`);
-  };
   async function finish() {
     const failed = checks.filter(c => !c[1]).map(c => c[0]);
     if (checks.length) console.log(`\n${checks.length - failed.length}/${checks.length} passed${failed.length ? `\nFAILED: ${failed.join('; ')}` : ''}`);

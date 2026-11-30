@@ -15,7 +15,7 @@ Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's 
 ## Contents
 
 - [Highlights](#highlights)
-- [Install](#install)
+- [Setup guide](#setup-guide)
 - [Using it](#using-it)
 - [Tools](#tools)
 - [Performance and token cost](#performance-and-token-cost)
@@ -42,9 +42,25 @@ Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's 
 - **Several agy windows, one Chrome.** Each agy session keeps its own tab and never closes another session's tabs. If the session that owns the connection exits, another one takes over.
 - **Visible cursor.** An animated cursor, highlight and click ripple are drawn in the page, so recordings show what the agent did.
 
-## Install
+## Setup guide
 
-**Requirements:** Node 18 or newer, Google Chrome, and `agy`. Optionally, `ffmpeg` on your PATH for mp4, webm and gif recordings; without it, recordings are saved as `.avi`.
+Setup takes about five minutes and is done once. It works on Windows, macOS and Linux.
+
+### 1. Check the requirements
+
+| You need | Check with | Get it |
+|---|---|---|
+| Node.js 18 or newer | `node -v` | [nodejs.org](https://nodejs.org) (LTS) |
+| Google Chrome (or another Chromium browser that loads unpacked extensions) | — | [google.com/chrome](https://www.google.com/chrome/) |
+| Antigravity CLI (`agy`) | `agy` starts in a terminal | [antigravity.google](https://antigravity.google) |
+| Git | `git --version` | [git-scm.com](https://git-scm.com) |
+| *Optional:* ffmpeg, for mp4/webm/gif recordings | `ffmpeg -version` | Windows: `winget install Gyan.FFmpeg` · macOS: `brew install ffmpeg` · Linux: `sudo apt install ffmpeg` |
+
+Without ffmpeg everything still works, but recordings are saved as `.avi`.
+
+### 2. Get the code and run the installer
+
+Clone it somewhere permanent. The plugin is linked to this folder, so don't delete or move it later.
 
 ```bash
 git clone https://github.com/SinghAbhinav04/agy-in-chrome.git
@@ -52,25 +68,68 @@ cd agy-in-chrome
 node scripts/install.mjs --allow-tools
 ```
 
-The installer:
+You should see:
 
-| Step | What happens |
+```text
+> Installing server dependencies
+> Installing plugin at ~/.gemini/config/plugins/agy-in-chrome
+> Pre-approved 25 agy-in-chrome tool(s) in ~/.gemini/antigravity-cli/settings.json (backup: settings.json.bak)
+ffmpeg: found (recordings saved as mp4)
+```
+
+What the installer does:
+
+| Step | Details |
 |---|---|
-| Server dependencies | `npm install` in `server/` |
-| Plugin | Linked into `~/.gemini/config/plugins/agy-in-chrome` (`--copy` copies it instead) |
-| `mcp_config.json` | Written with absolute paths for your machine |
-| `--allow-tools` | Adds this plugin's tools (only these) to agy's `permissions.allow`, so agy doesn't ask before each browser step. `settings.json` is backed up first. |
+| Server dependencies | Runs `npm install` in `server/` |
+| Plugin | Links this folder into `~/.gemini/config/plugins/agy-in-chrome`. Use `--copy` to copy it instead |
+| `mcp_config.json` | Writes the absolute path to the server for your machine |
+| `--allow-tools` | Pre-approves this plugin's 25 tools (and nothing else) in agy, so it doesn't ask before every browser step. Leave the flag out if you'd rather approve each step. `settings.json` is backed up first |
 | `--disable-old` | Disables the older `agy-chrome-pilot` plugin, if you had it |
 
-Then load the extension once:
+### 3. Load the extension in Chrome
 
-1. Open `chrome://extensions` and turn on **Developer mode** (top right).
-2. Click **Load unpacked** and pick the `extension` folder of this repo.
-3. Restart `agy`. The extension icon shows a blue **ON** badge once agy is connected, and **…** while agy isn't running.
+1. Open **`chrome://extensions`** in the Chrome you use every day.
+2. Turn on **Developer mode** (switch in the top-right corner).
+3. Click **Load unpacked** and select the **`extension`** folder inside the cloned repo, for example `C:\Users\you\agy-in-chrome\extension`. The installer prints the exact path.
+4. *Optional:* pin it via the puzzle-piece icon so you can see its badge.
 
-> If you used the older *Agy Chrome Pilot* extension, remove it first. Two extensions fighting over the same port cause connection errors.
+> Remove the older *Agy Chrome Pilot* / *Antigravity Chrome Pilot* extension if it's still loaded. Two extensions on the same port cause connection errors.
 
-**Updating:** run `git pull`, then click the reload icon on the extension's card in `chrome://extensions` and restart agy.
+### 4. Start agy and check the connection
+
+1. Start (or restart) `agy`, so it loads the plugin.
+2. Ask it something simple:
+
+   ```text
+   > open example.com in chrome and tell me the heading
+   ```
+
+3. Check the result:
+   - A blue **Antigravity** tab group appears with example.com in it.
+   - Your current tab stays in front.
+   - The extension badge shows **ON**.
+   - agy answers "Example Domain".
+
+The badge shows **…** while agy isn't running; that's normal. Chrome also shows a bar saying *"Agy in Chrome" started debugging this browser* while agent tabs are open. It comes from Chrome itself and can't be hidden.
+
+### Updating
+
+```bash
+cd agy-in-chrome
+git pull
+node scripts/install.mjs --allow-tools   # picks up new tools
+```
+
+Then click the **reload** icon on the Agy in Chrome card in `chrome://extensions` and restart agy.
+
+### Uninstalling
+
+```bash
+node scripts/install.mjs --uninstall
+```
+
+This removes the plugin link and only this plugin's tool approvals (agy's `settings.json` is backed up first). Then remove the extension in `chrome://extensions` and delete the folder.
 
 ## Using it
 
@@ -215,9 +274,12 @@ Set these in the `env` block of `mcp_config.json`:
 
 ```bash
 cd server
-npm test        # 55 checks against local test pages (no internet needed)
-npm run bench   # speed and token cost on news.ycombinator.com
+npm test               # checks against local test pages (no internet needed)
+npm run bench          # speed and token cost on news.ycombinator.com
+REAL=1 npm test        # same suite in your own Chrome (quit agy first)
 ```
+
+With `REAL=1` the tests use the extension already loaded in your Chrome. They open background tabs in the Antigravity group, close them again when done, and delete the one test file they download. PowerShell: `$env:REAL=1; npm test`.
 
 The tests never touch your Chrome profile or a running agy. They start a throwaway Chrome profile in an off-screen window, load a copy of the extension pointed at test ports (38999/38998), and talk to the MCP server over stdio exactly as agy does. Set `CHROME_PATH` if Chrome isn't in a standard location.
 

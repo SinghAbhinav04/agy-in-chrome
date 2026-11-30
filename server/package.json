@@ -1,6 +1,6 @@
 {
   "name": "agy-in-chrome-server",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "MCP server for Agy in Chrome: WebSocket bridge to the Chrome extension, background tab recording, screenshots and token-lean page snapshots.",
   "type": "module",
   "main": "./index.mjs",
