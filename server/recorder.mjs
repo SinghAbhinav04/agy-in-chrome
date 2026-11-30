@@ -41,7 +41,7 @@ export function createSession({outputDir, tabId, url, format = 'mp4', fps = 15, 
     format,
     fps,
     framesDir,
-    outFile: path.join(outputDir, `${base}.${format === 'webm' ? 'webm' : format === 'avi' ? 'avi' : 'mp4'}`),
+    outFile: path.join(outputDir, `${base}.${['webm', 'avi', 'gif'].includes(format) ? format : 'mp4'}`),
     frames: [], // {file, ts}
     writes: [],
     startedAt: Date.now(),
@@ -147,8 +147,15 @@ function encodeWithFfmpeg(ff, s, durations, width, height) {
   const listFile = path.join(s.framesDir, 'list.ffconcat');
   fs.writeFileSync(listFile, lines.join('\n'));
 
-  const vf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${s.fps},format=yuv420p`;
-  const codec = s.format === 'webm'
+  let vf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${s.fps},format=yuv420p`;
+  if (s.format === 'gif') {
+    // Small shareable GIF: max 800px wide, max 10 fps, one palette per clip.
+    const gw = Math.min(800, W);
+    vf = `fps=${Math.min(s.fps, 10)},scale=${gw}:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4`;
+  }
+  const codec = s.format === 'gif'
+    ? []
+    : s.format === 'webm'
     ? ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '36', '-row-mt', '1', '-deadline', 'realtime']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-movflags', '+faststart'];
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-vf', vf, ...codec, s.outFile];

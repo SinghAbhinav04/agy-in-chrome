@@ -14,7 +14,7 @@ It works on its own: agent tabs stay behind yours, its clicks and keys go into i
 - **No popups.** `alert` / `confirm` / `prompt` / `beforeunload` dialogs in agent tabs are accepted automatically and reported back. The extension has access to all sites, so there's no per-site approval, and the installer can pre-approve the tools in agy.
 - **Fast.** Searches open the results page directly, scrolling is instant, and actions continue as soon as the page is interactive instead of waiting for every image and ad to load.
 - **Lean on tokens.** See [Token usage](#token-usage).
-- **Forms and uploads.** Fill React/Vue inputs, press keys, and attach files to `<input type=file>` without the OS file dialog.
+- **Everything Claude in Chrome does.** See [Compared with Claude in Chrome](#compared-with-claude-in-chrome).
 
 ## How it works
 
@@ -62,14 +62,36 @@ While an agent tab is controlled, Chrome shows a "started debugging this browser
 | `pilot_tabs` | List agent tabs and running recordings |
 | `pilot_open` | Open a URL in the current agent tab (`newTab` for another) |
 | `pilot_search` | DuckDuckGo / Google / Bing results page directly |
-| `pilot_navigate` / `pilot_select_tab` / `pilot_close_tab` / `pilot_close_group` | Tab control |
-| `pilot_snapshot` | Interactive elements as `[uid]` lines (`viewportOnly` for fewer) |
-| `pilot_click` / `pilot_fill` / `pilot_press` / `pilot_scroll` / `pilot_upload` | Actions; return only what changed |
-| `pilot_batch` | Several actions in one call, one diff at the end |
-| `pilot_read` | Page text, or only lines matching `find` |
-| `pilot_eval` | Run JavaScript in the agent tab |
-| `pilot_screenshot` | Save a screenshot (`fullPage`, `uid`, `clean`, `png`, `inline`) |
-| `pilot_record_start` / `pilot_record_stop` | Background video recording of an agent tab |
+| `pilot_navigate` | URL, or `back` / `forward` / `reload` |
+| `pilot_select_tab` / `pilot_close_tab` / `pilot_close_group` | Tab control |
+| `pilot_snapshot` | Interactive elements as `[uid]` lines with state (checked, expanded...). `query="login button"` returns only the best matches. Sees shadow DOM (open and closed) and same-origin iframes |
+| `pilot_click` | uid / text / selector, or `x,y` from a screenshot. `button` right/middle, `clicks` 2-3, `modifiers`, `hover` |
+| `pilot_fill` | Text inputs, rich editors (Slack, Notion, Docs), selects by option text, checkboxes/radios. Falls back to real typing when a site rejects scripted values. No target = type into the focused element |
+| `pilot_press` | Keys, combos and sequences: `"ctrl+a Backspace"`, `"ArrowDown"`, `repeat` |
+| `pilot_drag` | Sliders, sortable lists, HTML5 drag and drop, canvas |
+| `pilot_scroll` | Page, or the panel under an element / point (Gmail, chat panes); `uid` alone scrolls it into view |
+| `pilot_upload` | Files into `<input type=file>`, or dropped onto a drop zone |
+| `pilot_wait` | Until text/selector appears or disappears, instead of fixed sleeps |
+| `pilot_read` | Main article text first (`all` for the whole page), one element (`uid`), or only lines matching `find` |
+| `pilot_eval` | JavaScript with statements and top-level `await` |
+| `pilot_logs` | Console messages (`onlyErrors`) or network requests (`kind: "network"`), filtered by `pattern` |
+| `pilot_viewport` | Emulate a screen size / mobile in the agent tab only; your window is never resized |
+| `pilot_screenshot` | Viewport, `fullPage`, one element (`uid`) or a zoomed `region`; `clean`, `png`, `inline` (with click coordinates) |
+| `pilot_record_start` / `pilot_record_stop` | Background video recording of an agent tab: mp4, webm, gif or avi |
+| `pilot_batch` | Several actions (click, hover, fill, press, scroll, navigate, wait, drag) in one call, one diff at the end |
+
+## Compared with Claude in Chrome
+
+Everything Claude in Chrome's tools do is covered (coordinate clicks, hover, drag, key combos, `find`, form input, page text, console, network, resize, zoom, file upload, JavaScript, batching, GIF). On top of that:
+
+- **Works in the background.** Clicks, typing, screenshots and recording all go to the agent tab while you use other tabs. Nothing comes to the front.
+- **Real video,** not only GIFs: mp4/webm with the agent's cursor, recorded from Chrome's own renderer of the tab.
+- **Diff results.** Actions return only what changed on the page, not a new screenshot or tree.
+- **Closed shadow DOM, iframes, inner scroll panels and drop zones** are handled.
+- **No per-site approval.** Dialogs (`alert`, `confirm`, "Leave site?") are accepted automatically and reported.
+- **Viewport emulation is per tab,** so it never resizes your window.
+
+Not covered: driving several Chrome profiles or browsers at once (agy uses the Chrome the extension is loaded in), and cross-origin iframes. Chrome only lets an extension see into those through separate frame scripts, so they show up as one `iframe` element; click them by `x,y`.
 
 ## Token usage
 
@@ -77,12 +99,14 @@ Most of the cost of browser agents is page state sent back to the model. This mo
 
 | Where tokens go | What Agy in Chrome does |
 |---|---|
-| Tool schemas (sent every turn) | Short descriptions; rarely changed settings moved to env vars. 20 tools in ~7.6k chars, less than v1's 17 tools in ~7.9k. |
+| Tool schemas (sent every turn) | Short descriptions; rarely changed settings moved to env vars; the SDK's per-tool `$schema` URL is stripped. 24 tools in ~9.7k chars. |
 | Page snapshots | One short line per element (`[e12] a "Pricing" ->/pricing`), same-origin links shortened to paths, labels capped at 60 chars, default 60 elements, `viewportOnly` option. |
 | After every action | **Diff instead of full snapshot.** uids stay stable on a page, so a click returns only changed and new elements, or `(no visible change)`. `fill` returns nothing by default. |
 | Round trips | `pilot_batch` runs a known sequence (fill → fill → click) in one call with one diff at the end. |
-| Reading pages | `pilot_read find="price,plan"` returns matching lines instead of 8k chars of page text. |
-| Images | Screenshots are saved to disk and only the path is returned. `inline: true` sends a ≤1024px JPEG only when the model needs to look. |
+| Finding things | `pilot_snapshot query="checkout button"` returns ~3 lines instead of a 60-line snapshot. |
+| Reading pages | Main article first; `pilot_read find="price,plan"` returns matching lines instead of 8k chars of page text. |
+| Waiting | `pilot_wait text=...` returns as soon as it appears, so there are no screenshot-and-retry loops. |
+| Images | Screenshots are saved to disk and only the path is returned. `inline: true` sends a ≤1024px JPEG only when the model needs to look; `region` zooms into a small area instead of sending the whole screen. |
 | Video | Recording never goes through the model; you get a file path and a one-line summary. |
 
 ## Configuration (env vars in `mcp_config.json`)
@@ -101,7 +125,9 @@ Most of the cost of browser agents is page state sent back to the model. This mo
 ## Limits
 
 - `chrome://` pages and the Chrome Web Store can't be scripted by extensions.
-- If DevTools is already open on an agent tab, CDP features (trusted clicks, recording, dialogs) can't attach to it.
+- If DevTools is already open on an agent tab, CDP features (trusted clicks, typing, recording, dialogs, logs) can't attach to it.
+- Cross-origin iframes (e.g. embedded payment or captcha frames) appear as a single `iframe` element; interact with them by `x,y`.
+- Console capture (`console.*`) starts the first time `pilot_logs` reads the console on a tab (earlier messages are replayed). It is not on from the start, because some bot checks detect it.
 - Site permissions such as camera, microphone, location and notifications are not granted automatically. Doing that would change them for your whole browser, not just agent tabs.
 
 ## License

@@ -14,6 +14,7 @@ const attachedDebugTabs = new Set();
 chrome.debugger.onDetach.addListener(source => {
   if (source?.tabId !== undefined) {
     attachedDebugTabs.delete(source.tabId);
+    consoleOn.delete(source.tabId);
   }
 });
 
@@ -186,7 +187,7 @@ async function ensureOverlay(tabId, statusText) {
   try {
     await chrome.scripting.executeScript({
       target: {tabId},
-      files: ['overlay.js'],
+      files: ['dom.js', 'overlay.js'],
     });
     if (statusText) {
       await chrome.scripting.executeScript({
@@ -221,8 +222,10 @@ async function openTab(
     targetWindowId = allWins[0]?.id;
   }
 
+  // Open blank, attach the debugger, then load: page-load requests, console
+  // errors and dialogs are all captured.
   const tab = await chrome.tabs.create({
-    url,
+    url: 'about:blank',
     active: active && !backgroundMode,
     ...(targetWindowId !== undefined ? {windowId: targetWindowId} : {}),
   });
@@ -240,9 +243,15 @@ async function openTab(
     collapsed: false,
   });
 
-  // Attach right away so page dialogs (alert/confirm/beforeunload) can never block the agent.
   await ensureDebugger(tab.id);
   if (url && url !== 'about:blank') {
+    await chrome.tabs.update(tab.id, {url});
+    // Don't mistake the old about:blank for the loaded page.
+    for (let i = 0; i < 20; i++) {
+      const t = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!t || t.status === 'loading' || (t.url && t.url !== 'about:blank')) break;
+      await sleep(25);
+    }
     await waitForTabReady(tab.id);
   }
   const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
@@ -351,6 +360,11 @@ async function ensureDebugger(tabId) {
     await chrome.debugger.attach({tabId}, '1.3');
     attachedDebugTabs.add(tabId);
     await chrome.debugger.sendCommand({tabId}, 'Page.enable').catch(() => {});
+    // Network + browser log capture for pilot_logs (cheap, buffered here).
+    // Runtime (console.*) is only enabled on the first console read, because
+    // some bot checks look for it.
+    await chrome.debugger.sendCommand({tabId}, 'Network.enable').catch(() => {});
+    await chrome.debugger.sendCommand({tabId}, 'Log.enable').catch(() => {});
     // Focus emulation makes Chrome keep rendering this tab even when it is in the
     // background or its window is covered, so clicks, screenshots and recordings
     // keep working while the user does something else.
@@ -371,31 +385,70 @@ async function sendCdp(tabId, method, params = {}) {
   return await chrome.debugger.sendCommand({tabId}, method, params);
 }
 
-async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false) {
+async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false, query = '') {
   await ensureOverlay(tabId);
+  for (let i = 0; i < 10; i++) {
+    const pending = await execIn(tabId, () => window.__agyDom?.framesPending() || 0).catch(() => 0);
+    if (!pending) break;
+    await sleep(100);
+  }
   const [{result}] = await chrome.scripting.executeScript({
     target: {tabId},
-    func: (limit, viewportOnly) => {
+    func: (limit, viewportOnly, query) => {
+      const D = window.__agyDom;
+      const SEL = D.INTERACTIVE;
+      const NATIVE = 'a, button, input, textarea, select, summary, [role], [contenteditable]';
+      const words = String(query || '')
+        .toLowerCase()
+        .split(/[\s,]+/)
+        .filter(w => w.length > 1);
       let next = window.__agyNextUid || 1;
+      const vh = innerHeight;
+      const vw = innerWidth;
+      const labels = new Map();
       const items = [];
-      const vh = window.innerHeight;
-      const vw = window.innerWidth;
-      const nodes = document.querySelectorAll(
-        'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"], [contenteditable="true"]',
-      );
-      for (const el of nodes) {
-        const r = el.getBoundingClientRect();
-        const style = window.getComputedStyle(el);
-        if (
-          r.width < 2 ||
-          r.height < 2 ||
-          style.visibility === 'hidden' ||
-          style.display === 'none'
-        ) {
-          continue;
+      for (const el of D.all(SEL)) {
+        const b = D.box(el);
+        if (b.width < 2 || b.height < 2) continue;
+        const st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+        if (st.visibility === 'hidden' || st.display === 'none') continue;
+        if (viewportOnly && !words.length && (b.y + b.height < 0 || b.y > vh || b.x + b.width < 0 || b.x > vw)) continue;
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || '';
+        const type = el.getAttribute('type') || '';
+        const lab = D.label(el).slice(0, 60);
+        if (!lab && !el.matches(NATIVE)) continue; // unlabeled tabindex divs are noise
+        // Skip a nested control that just repeats its parent (e.g. <a><button>Buy</button></a>).
+        let dup = false;
+        for (let p = el.parentElement, i = 0; p && i < 4; p = p.parentElement, i++) {
+          if (labels.has(p) && labels.get(p) === lab) {
+            dup = true;
+            break;
+          }
         }
-        if (viewportOnly && (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw)) {
-          continue;
+        if (dup) continue;
+        let href = tag === 'a' ? el.getAttribute('href') || '' : '';
+        if (href && !href.startsWith('javascript:')) {
+          try {
+            const u = new URL(href, location.href);
+            href = u.origin === location.origin ? u.pathname + u.search : u.href;
+          } catch {}
+        }
+        let val = '';
+        if (tag === 'select') val = el.selectedOptions?.[0]?.text?.trim() || '';
+        else if ((tag === 'input' && !/^(checkbox|radio|submit|button|reset|image|file)$/i.test(type)) || tag === 'textarea')
+          val = String(el.value || '');
+        const states = [];
+        if (/^(checkbox|radio)$/i.test(type)) states.push(el.checked ? 'checked' : 'unchecked');
+        else if (el.hasAttribute('aria-checked')) states.push(el.getAttribute('aria-checked') === 'true' ? 'checked' : 'unchecked');
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') states.push('disabled');
+        if (el.hasAttribute('aria-expanded')) states.push(el.getAttribute('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
+        if (el.getAttribute('aria-selected') === 'true') states.push('selected');
+        let score = 0;
+        if (words.length) {
+          const hay = `${tag} ${type} ${role} ${lab} ${href} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('name') || ''}`.toLowerCase();
+          score = words.filter(w => hay.includes(w)).length;
+          if (!score) continue;
         }
         // Keep the same uid for an element across snapshots so diffs stay small
         // and earlier uids remain valid.
@@ -404,46 +457,21 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false) 
           uid = `e${next++}`;
           el.setAttribute('data-agy-uid', uid);
         }
-        const tag = el.tagName.toLowerCase();
-        const type = el.getAttribute('type') || '';
-        const role = el.getAttribute('role') || '';
-        const label = (
-          el.getAttribute('aria-label') ||
-          el.innerText ||
-          el.getAttribute('placeholder') ||
-          el.getAttribute('name') ||
-          el.getAttribute('title') ||
-          ''
-        )
-          .trim()
-          .replace(/\s+/g, ' ')
-          .slice(0, 60);
-        let href = tag === 'a' ? el.getAttribute('href') || '' : '';
-        if (href && !href.startsWith('javascript:')) {
-          try {
-            const u = new URL(href, location.href);
-            href = u.origin === location.origin ? u.pathname + u.search : u.href;
-          } catch {}
-        }
-        const val =
-          tag === 'input' || tag === 'textarea' || tag === 'select'
-            ? String(el.value || '').slice(0, 40)
-            : '';
-        items.push({
-          uid,
-          tag,
-          type,
-          role,
-          label,
-          href: href.slice(0, 80),
-          value: val,
-        });
-        if (items.length >= limit) break;
+        labels.set(el, lab);
+        items.push({uid, tag, type, role, label: lab, href: href.slice(0, 80), value: val.slice(0, 40), state: states.join(','), score});
+        if (!words.length && items.length >= limit) break;
       }
       window.__agyNextUid = next;
-      return {title: document.title, url: location.href, elements: items};
+      let out = items;
+      if (words.length) out = items.sort((a, b) => b.score - a.score).slice(0, limit);
+      return {
+        title: document.title,
+        url: location.href,
+        elements: out.map(({score, ...e}) => e),
+        ...(words.length ? {matches: items.length} : {}),
+      };
     },
-    args: [maxElements, Boolean(viewportOnly)],
+    args: [maxElements, Boolean(viewportOnly), query || ''],
   });
   const dialogs = dialogLog.get(tabId);
   if (dialogs?.length && result) {
@@ -453,87 +481,300 @@ async function buildPageSnapshot(tabId, maxElements = 80, viewportOnly = false) 
   return result;
 }
 
-async function locateAndAnimate(tabId, {uid, selector, text, label, clickAnim, markAttr}) {
+async function locateAndAnimate(tabId, {uid, selector, text, x, y, label, clickAnim, markAttr, forInput}) {
   await ensureOverlay(tabId);
   const [{result}] = await chrome.scripting.executeScript({
     target: {tabId},
-    func: async (u, sel, txt, lbl, doClickAnim, attrName) => {
+    func: async (u, sel, txt, px, py, lbl, doClickAnim, attrName, forInput) => {
+      const D = window.__agyDom;
       let el = null;
-      if (u) el = document.querySelector(`[data-agy-uid="${CSS.escape(u)}"]`);
-      if (!el && sel) el = document.querySelector(sel);
+      let point = null;
+      if (u) el = D.byUid(u);
+      if (!el && sel) {
+        try {
+          el = D.one(sel);
+        } catch {}
+      }
       if (!el && txt) {
         const needle = txt.trim().toLowerCase();
-        const list = Array.from(
-          document.querySelectorAll(
-            'a, button, input, textarea, select, [role="button"], [role="link"], label',
-          ),
-        );
-        el = list.find(n =>
-          (
-            n.innerText ||
-            n.getAttribute('aria-label') ||
-            n.getAttribute('placeholder') ||
-            n.value ||
-            ''
-          )
-            .trim()
-            .toLowerCase()
-            .includes(needle),
-        );
+        const list = D.all(`${D.INTERACTIVE}, label, [aria-label], [title]`).filter(n => {
+          const b = D.box(n);
+          return b.width > 1 && b.height > 1;
+        });
+        const name = n => D.label(n).toLowerCase();
+        el = list.find(n => name(n) === needle) || list.find(n => name(n).includes(needle)) || null;
       }
-      if (!el) return {found: false};
+      if (el && forInput && el.tagName === 'LABEL' && el.control) el = el.control;
+      if (!el && typeof px === 'number' && typeof py === 'number') {
+        point = {x: px, y: py};
+        el = D.atPoint(px, py);
+      }
+      if (!el && !point) return {found: false};
 
-      if (attrName) {
-        document.querySelectorAll(`[${attrName}]`).forEach(n => n.removeAttribute(attrName));
+      if (el && attrName) {
+        D.all(`[${attrName}]`).forEach(n => n.removeAttribute(attrName));
         el.setAttribute(attrName, '1');
       }
-
-      const pre = el.getBoundingClientRect();
-      if (pre.top < 0 || pre.bottom > innerHeight || pre.left < 0 || pre.right > innerWidth) {
-        el.scrollIntoView({behavior: 'instant', block: 'center', inline: 'center'});
-        await new Promise(r => setTimeout(r, 30));
-      }
-      const r = el.getBoundingClientRect();
-      const elLabel = (
-        el.getAttribute('aria-label') ||
-        el.innerText ||
-        el.getAttribute('placeholder') ||
-        el.getAttribute('name') ||
-        el.tagName
-      )
-        .trim()
-        .replace(/\s+/g, ' ')
-        .slice(0, 40);
-      const rect = {
-        x: r.left,
-        y: r.top,
-        width: r.width,
-        height: r.height,
-        cx: r.left + r.width / 2,
-        cy: r.top + r.height / 2,
-      };
-      const textLabel = lbl || elLabel || el.tagName.toLowerCase();
-      if (window.__agyPilotOverlay) {
-        if (doClickAnim) {
-          await window.__agyPilotOverlay.clickAt(rect.cx, rect.cy, textLabel, rect);
-        } else {
-          await window.__agyPilotOverlay.moveTo(rect.cx, rect.cy, textLabel, 300, rect);
+      let scrolled = false;
+      if (el && !point) {
+        const pre = D.box(el);
+        if (pre.y < 0 || pre.y + pre.height > innerHeight || pre.x < 0 || pre.x + pre.width > innerWidth) {
+          el.scrollIntoView({behavior: 'instant', block: 'center', inline: 'center'});
+          scrolled = true;
+          await new Promise(r => setTimeout(r, 30));
         }
+      }
+      const b = point
+        ? {x: point.x, y: point.y, width: 0, height: 0, cx: point.x, cy: point.y}
+        : D.box(el);
+      const tag = el ? el.tagName.toLowerCase() : '';
+      const type = el?.type || '';
+      const role = el?.getAttribute?.('role') || '';
+      const kind = !el
+        ? 'other'
+        : tag === 'select'
+          ? 'select'
+          : (tag === 'input' && /^(checkbox|radio)$/i.test(type)) || /^(checkbox|radio|switch|menuitemcheckbox)$/.test(role)
+            ? 'check'
+            : tag === 'textarea' || (tag === 'input' && !/^(button|submit|reset|image|file|range|color)$/i.test(type))
+              ? 'text'
+              : el.isContentEditable
+                ? 'editable'
+                : 'other';
+      const elLabel = (el ? D.label(el) : '').slice(0, 40) || tag || `${px},${py}`;
+      const textLabel = lbl || elLabel;
+      if (window.__agyPilotOverlay) {
+        const rect = point ? null : b;
+        if (doClickAnim) await window.__agyPilotOverlay.clickAt(b.cx, b.cy, textLabel, rect);
+        else await window.__agyPilotOverlay.moveTo(b.cx, b.cy, textLabel, 200, rect);
       }
       return {
         found: true,
-        rect,
-        tag: el.tagName.toLowerCase(),
+        rect: b,
+        tag,
+        type,
+        kind,
+        scrolled,
         label: elLabel,
+        options: tag === 'select' ? Array.from(el.options).slice(0, 40).map(o => o.text.trim()) : undefined,
+        checked:
+          kind === 'check' ? ('checked' in el ? el.checked : el.getAttribute('aria-checked') === 'true') : undefined,
       };
     },
-    args: [uid || null, selector || null, text || null, label || null, Boolean(clickAnim), markAttr || null],
+    args: [
+      uid || null,
+      selector || null,
+      text || null,
+      typeof x === 'number' ? x : null,
+      typeof y === 'number' ? y : null,
+      label || null,
+      Boolean(clickAnim),
+      markAttr || null,
+      Boolean(forInput),
+    ],
   });
   if (!result?.found) {
     throw new Error(
       `Target element not found (uid=${uid ?? ''}, selector=${selector ?? ''}, text=${text ?? ''}). Run pilot_snapshot first.`,
     );
   }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Trusted input through CDP (works on background tabs, never moves the user's
+// real mouse or keyboard).
+// ---------------------------------------------------------------------------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const MOD_BITS = {alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, win: 4, windows: 4, shift: 8};
+function modBits(mods) {
+  return String(mods || '')
+    .toLowerCase()
+    .split('+')
+    .reduce((m, k) => m | (MOD_BITS[k.trim()] || 0), 0);
+}
+
+async function mouseClick(tabId, x, y, {button = 'left', clicks = 1, modifiers = 0} = {}) {
+  await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+  for (let n = 1; n <= clicks; n++) {
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button, clickCount: n, modifiers});
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button, clickCount: n, modifiers});
+  }
+}
+
+const KEY_DEFS = {
+  enter: ['Enter', 'Enter', 13, '\r'],
+  return: ['Enter', 'Enter', 13, '\r'],
+  tab: ['Tab', 'Tab', 9],
+  escape: ['Escape', 'Escape', 27],
+  esc: ['Escape', 'Escape', 27],
+  backspace: ['Backspace', 'Backspace', 8],
+  delete: ['Delete', 'Delete', 46],
+  space: [' ', 'Space', 32, ' '],
+  arrowup: ['ArrowUp', 'ArrowUp', 38],
+  arrowdown: ['ArrowDown', 'ArrowDown', 40],
+  arrowleft: ['ArrowLeft', 'ArrowLeft', 37],
+  arrowright: ['ArrowRight', 'ArrowRight', 39],
+  up: ['ArrowUp', 'ArrowUp', 38],
+  down: ['ArrowDown', 'ArrowDown', 40],
+  left: ['ArrowLeft', 'ArrowLeft', 37],
+  right: ['ArrowRight', 'ArrowRight', 39],
+  home: ['Home', 'Home', 36],
+  end: ['End', 'End', 35],
+  pageup: ['PageUp', 'PageUp', 33],
+  pagedown: ['PageDown', 'PageDown', 34],
+  insert: ['Insert', 'Insert', 45],
+};
+const EDIT_COMMANDS = {a: 'selectAll', c: 'copy', x: 'cut', v: 'paste', z: 'undo', y: 'redo'};
+
+function keyDef(name) {
+  const k = name.toLowerCase();
+  if (KEY_DEFS[k]) return KEY_DEFS[k];
+  if (/^f([1-9]|1[0-2])$/.test(k)) return [k.toUpperCase(), k.toUpperCase(), 111 + Number(k.slice(1))];
+  if (name.length === 1) {
+    const up = name.toUpperCase();
+    const code = /[a-z]/i.test(name) ? `Key${up}` : /\d/.test(name) ? `Digit${name}` : '';
+    return [name, code, /[a-z0-9]/i.test(name) ? up.charCodeAt(0) : 0, name];
+  }
+  return [name, name, 0];
+}
+
+async function pressCombo(tabId, combo) {
+  const parts = combo.split('+').filter(Boolean);
+  const main = parts.pop() || combo;
+  const modifiers = modBits(parts.join('+'));
+  let [key, code, keyCode, txt] = keyDef(main);
+  if (modifiers & 8 && key.length === 1) {
+    key = key.toUpperCase();
+    if (txt) txt = txt.toUpperCase();
+  }
+  const text = modifiers & 7 ? undefined : txt; // ctrl/alt/meta combos type nothing
+  const cmd = modifiers & 6 ? EDIT_COMMANDS[main.toLowerCase()] : undefined;
+  const base = {key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers};
+  const down = {type: text ? 'keyDown' : 'rawKeyDown', ...base, ...(text ? {text, unmodifiedText: text} : {})};
+  try {
+    await sendCdp(tabId, 'Input.dispatchKeyEvent', {...down, ...(cmd ? {commands: [cmd]} : {})});
+  } catch {
+    await sendCdp(tabId, 'Input.dispatchKeyEvent', down);
+  }
+  await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyUp', ...base});
+}
+
+async function pressKeys(tabId, keys, repeat = 1) {
+  const combos = String(keys).trim().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < repeat; i++) for (const c of combos) await pressCombo(tabId, c);
+}
+
+async function typeText(tabId, value, perKey) {
+  if (!perKey) {
+    await sendCdp(tabId, 'Input.insertText', {text: value});
+    return;
+  }
+  for (const ch of value) {
+    if (ch === '\n') await pressCombo(tabId, 'Enter');
+    else {
+      await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyDown', key: ch, text: ch, unmodifiedText: ch});
+      await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyUp', key: ch});
+    }
+  }
+}
+
+function normalizeUrl(url) {
+  const u = String(url || '').trim();
+  if (!u || /^[a-z][a-z0-9+.-]*:/i.test(u)) return u || 'about:blank';
+  return `https://${u}`;
+}
+
+async function settle(tabId, ms = 150) {
+  await sleep(ms);
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  if (t?.status === 'loading') await waitForTabReady(tabId, 8000);
+}
+
+// ---------------------------------------------------------------------------
+// Console + network capture (pilot_logs), drag data, cleared when the tab
+// navigates to another site.
+// ---------------------------------------------------------------------------
+const consoleLog = new Map(); // tabId -> [{level, text}]
+const netLog = new Map(); // tabId -> Map(requestId -> entry)
+const consoleOn = new Set();
+const dragData = new Map();
+const tabOrigin = new Map();
+
+function pushConsole(tabId, level, text) {
+  const list = consoleLog.get(tabId) || [];
+  list.push({level, text: String(text).slice(0, 400)});
+  if (list.length > 400) list.splice(0, list.length - 400);
+  consoleLog.set(tabId, list);
+}
+function netOf(tabId) {
+  let m = netLog.get(tabId);
+  if (!m) netLog.set(tabId, (m = new Map()));
+  return m;
+}
+const argText = a =>
+  a.type === 'string' ? a.value : a.value !== undefined ? JSON.stringify(a.value) : a.description || a.type;
+
+chrome.debugger.onEvent.addListener((source, method, p) => {
+  const tabId = source.tabId;
+  if (tabId === undefined) return;
+  switch (method) {
+    case 'Input.dragIntercepted':
+      dragData.set(tabId, p.data);
+      break;
+    case 'Runtime.consoleAPICalled':
+      pushConsole(tabId, p.type, (p.args || []).map(argText).join(' '));
+      break;
+    case 'Runtime.exceptionThrown': {
+      const d = p.exceptionDetails || {};
+      pushConsole(tabId, 'exception', d.exception?.description || d.text);
+      break;
+    }
+    case 'Log.entryAdded':
+      pushConsole(tabId, p.entry.level, `${p.entry.text}${p.entry.url ? ` (${p.entry.url})` : ''}`);
+      break;
+    case 'Network.requestWillBeSent': {
+      const m = netOf(tabId);
+      m.set(p.requestId, {method: p.request.method, url: p.request.url, type: (p.type || '').toLowerCase(), status: 'pending'});
+      if (m.size > 500) m.delete(m.keys().next().value);
+      break;
+    }
+    case 'Network.responseReceived': {
+      const e = netOf(tabId).get(p.requestId);
+      if (e) {
+        e.status = p.response.status;
+        e.mime = p.response.mimeType;
+      }
+      break;
+    }
+    case 'Network.loadingFinished': {
+      const e = netOf(tabId).get(p.requestId);
+      if (e) e.size = p.encodedDataLength;
+      break;
+    }
+    case 'Network.loadingFailed': {
+      const e = netOf(tabId).get(p.requestId);
+      if (e) e.status = p.canceled ? 'canceled' : `failed ${p.errorText}`;
+      break;
+    }
+    case 'Page.frameNavigated': {
+      if (p.frame.parentId) break;
+      let origin = '';
+      try {
+        origin = new URL(p.frame.url).origin;
+      } catch {}
+      if (tabOrigin.has(tabId) && tabOrigin.get(tabId) !== origin) {
+        consoleLog.delete(tabId);
+        netLog.delete(tabId);
+      }
+      tabOrigin.set(tabId, origin);
+      break;
+    }
+  }
+});
+
+async function execIn(tabId, func, args = []) {
+  const [{result}] = await chrome.scripting.executeScript({target: {tabId}, func, args});
   return result;
 }
 
@@ -705,16 +946,16 @@ async function takeScreenshot(tabId, params) {
   // Work out the clip in CSS pixels: an element, the full page, or the viewport.
   let target = null;
   if (params.uid || params.selector) {
+    await ensureOverlay(tabId);
     const [{result}] = await chrome.scripting.executeScript({
       target: {tabId},
       func: (u, sel) => {
-        const el = u
-          ? document.querySelector(`[data-agy-uid="${CSS.escape(u)}"]`)
-          : document.querySelector(sel);
+        const D = window.__agyDom;
+        const el = u ? D.byUid(u) : D.one(sel);
         if (!el) return null;
         el.scrollIntoView({block: 'center', inline: 'center'});
-        const r = el.getBoundingClientRect();
-        return {x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height};
+        const r = D.box(el);
+        return {x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height};
       },
       args: [params.uid || null, params.selector || null],
     });
@@ -728,7 +969,12 @@ async function takeScreenshot(tabId, params) {
     .catch(() => null);
   const dpr = dprRes?.[0]?.result || 1;
   let clip;
-  if (target) {
+  const region = Array.isArray(params.region) && params.region.length === 4 ? params.region : null;
+  if (region) {
+    const [x0, y0, x1, y1] = region;
+    clip = {x: vv.pageX + Math.min(x0, x1), y: vv.pageY + Math.min(y0, y1), width: Math.abs(x1 - x0), height: Math.abs(y1 - y0)};
+    target = clip;
+  } else if (target) {
     clip = target;
   } else if (params.fullPage) {
     const cs = metrics.cssContentSize || metrics.contentSize;
@@ -737,7 +983,12 @@ async function takeScreenshot(tabId, params) {
     clip = {x: vv.pageX, y: vv.pageY, width: vv.clientWidth, height: vv.clientHeight};
   }
   const maxWidth = params.maxWidth || 0;
-  const scale = maxWidth ? Math.min(1, maxWidth / (clip.width * dpr)) : 1;
+  // Regions are zoomed: re-rendered at up to 4x so small UI is readable.
+  const scale = region
+    ? Math.min(2, Math.max(1, (maxWidth || 900) / (clip.width * dpr)))
+    : maxWidth
+      ? Math.min(1, maxWidth / (clip.width * dpr))
+      : 1;
   const setHud = visible =>
     chrome.scripting
       .executeScript({
@@ -751,15 +1002,28 @@ async function takeScreenshot(tabId, params) {
       .catch(() => {});
   if (params.clean) await setHud(false);
   try {
-    const {data} = await sendCdp(tabId, 'Page.captureScreenshot', {
-      format,
-      ...(format === 'jpeg' ? {quality: params.quality ?? 80} : {}),
-      // A plain viewport shot needs no clip; a clip is only for elements,
-      // full pages, or downscaling.
-      ...(target || params.fullPage || scale < 1 ? {clip: {...clip, scale}} : {}),
-      captureBeyondViewport: Boolean(params.fullPage || target),
+    const shot = s =>
+      sendCdp(tabId, 'Page.captureScreenshot', {
+        format,
+        ...(format === 'jpeg' ? {quality: params.quality ?? 80} : {}),
+        // A plain viewport shot needs no clip; a clip is only for elements,
+        // regions, full pages, or scaling.
+        ...(target || params.fullPage || s !== 1 ? {clip: {...clip, scale: s}} : {}),
+        captureBeyondViewport: Boolean(params.fullPage || (target && !region)),
+      });
+    const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('capture timeout')), 8000));
+    // Upscaled captures can stall on a background tab; fall back to scale 1.
+    const {data} = await Promise.race([shot(scale), timeout]).catch(err => {
+      if (scale > 1) return shot(1);
+      throw err;
     });
-    return {base64: data, format};
+    return {
+      base64: data,
+      format,
+      cssWidth: Math.round(clip.width),
+      imgWidth: Math.round(clip.width * (target || params.fullPage || scale !== 1 ? scale : dpr)),
+      viewport: !target && !params.fullPage,
+    };
   } finally {
     if (params.clean) await setHud(true);
   }
@@ -783,12 +1047,12 @@ async function dispatchCommand(method, params) {
       if (params.reuse || (params.newTab === false && groupHasTabs)) {
         const cur = await resolveGroupTab(params.tabId, groupTitle);
         await ensureDebugger(cur.tabId);
-        await chrome.tabs.update(cur.tabId, {url: params.url, ...focusProps()});
+        await chrome.tabs.update(cur.tabId, {url: normalizeUrl(params.url), ...focusProps()});
         await waitForTabReady(cur.tabId);
         const snap = await buildPageSnapshot(cur.tabId, 60);
         return {tabId: cur.tabId, snapshot: snap};
       }
-      const tabInfo = await openTab(params.url, groupTitle, groupColor, true);
+      const tabInfo = await openTab(normalizeUrl(params.url), groupTitle, groupColor, true);
       const snap = await buildPageSnapshot(tabInfo.tabId, 60).catch(() => null);
       return {tabInfo, snapshot: snap};
     }
@@ -807,142 +1071,196 @@ async function dispatchCommand(method, params) {
     case 'navigate': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
       await ensureDebugger(tab.tabId);
-      await chrome.tabs.update(tab.tabId, {url: params.url, ...focusProps()});
+      const how = String(params.url || '').trim().toLowerCase();
+      if (how === 'back') await chrome.tabs.goBack(tab.tabId);
+      else if (how === 'forward') await chrome.tabs.goForward(tab.tabId);
+      else if (how === 'reload') await chrome.tabs.reload(tab.tabId);
+      else await chrome.tabs.update(tab.tabId, {url: normalizeUrl(params.url), ...focusProps()});
+      await sleep(how === 'back' || how === 'forward' ? 150 : 0);
       await waitForTabReady(tab.tabId);
       const snap = await buildPageSnapshot(tab.tabId, 60);
       return {tabId: tab.tabId, snapshot: snap};
     }
     case 'snapshot': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
-      return await buildPageSnapshot(tab.tabId, params.maxElements || 80, params.viewportOnly);
+      return await buildPageSnapshot(tab.tabId, params.maxElements || 80, params.viewportOnly, params.query);
     }
     case 'click': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
       await prepTab(tab.tabId);
+      const targeted = params.uid || params.selector || params.text;
+      const button = ['left', 'right', 'middle'].includes(params.button) ? params.button : 'left';
+      const clicks = Math.min(Math.max(Number(params.clicks) || 1, 1), 3);
       const loc = await locateAndAnimate(tab.tabId, {
         uid: params.uid,
         selector: params.selector,
         text: params.text,
-        label: params.label || `Clicking ${params.uid || params.text || params.selector || 'element'}`,
-        clickAnim: true,
+        x: targeted ? undefined : params.x,
+        y: targeted ? undefined : params.y,
+        label: params.hover ? `Hovering ${params.uid || params.text || ''}` : undefined,
+        clickAnim: !params.hover,
         markAttr: 'data-agy-target',
       });
-
+      if (loc.tag === 'select' && !params.hover && button === 'left') {
+        // A native <select> popup would open on the user's screen; pick with pilot_fill instead.
+        return {clickedLabel: loc.label, note: `options: ${loc.options.join(' | ')} (choose with pilot_fill)`, snapshot: null};
+      }
       const hasDbg = await ensureDebugger(tab.tabId);
       if (hasDbg) {
-        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {
-          type: 'mouseMoved',
-          x: loc.rect.cx,
-          y: loc.rect.cy,
-        });
-        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: loc.rect.cx,
-          y: loc.rect.cy,
-          button: 'left',
-          clickCount: 1,
-        });
-        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: loc.rect.cx,
-          y: loc.rect.cy,
-          button: 'left',
-          clickCount: 1,
-        });
+        if (params.hover) {
+          await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
+          await sleep(250);
+        } else {
+          if (button === 'right') {
+            // Let page menus open but never the native one (it would pop up over the user's work).
+            await execIn(tab.tabId, () => {
+              const h = e => e.preventDefault();
+              window.addEventListener('contextmenu', h);
+              setTimeout(() => window.removeEventListener('contextmenu', h), 1500);
+            }).catch(() => {});
+          }
+          // Moving the cursor can change the layout (a hover menu closes, a sticky
+          // header appears), so re-measure the target after it arrives.
+          let pt = {x: loc.rect.cx, y: loc.rect.cy};
+          if (targeted) {
+            await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
+            await sleep(40);
+            const now = await execIn(tab.tabId, () => {
+              const el = window.__agyDom?.one('[data-agy-target="1"]');
+              return el ? window.__agyDom.box(el) : null;
+            }).catch(() => null);
+            if (now && now.width) pt = {x: now.cx, y: now.cy};
+          }
+          await mouseClick(tab.tabId, pt.x, pt.y, {button, clicks, modifiers: modBits(params.modifiers)});
+        }
       } else {
-        await chrome.scripting.executeScript({
-          target: {tabId: tab.tabId},
-          func: () => {
-            const el = document.querySelector('[data-agy-target="1"]');
-            el?.focus?.();
-            el?.click?.();
-          },
+        await execIn(tab.tabId, () => {
+          const el = window.__agyDom.one('[data-agy-target="1"]');
+          el?.focus?.();
+          el?.click?.();
         });
       }
-
-      await new Promise(r => setTimeout(r, 150));
-      const after = await chrome.tabs.get(tab.tabId).catch(() => null);
-      if (after?.status === 'loading') await waitForTabReady(tab.tabId, 8000);
-      const snap =
-        params.withSnapshot === false ? null : await buildPageSnapshot(tab.tabId, 60);
+      await settle(tab.tabId);
+      const snap = params.withSnapshot === false ? null : await buildPageSnapshot(tab.tabId, 60);
       return {clickedLabel: loc.label, snapshot: snap};
     }
     case 'fill': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
       await prepTab(tab.tabId);
-      const loc = await locateAndAnimate(tab.tabId, {
-        uid: params.uid,
-        selector: params.selector,
-        text: params.text,
-        label: `Filling ${params.uid || params.text || 'field'}`,
-        clickAnim: true,
-        markAttr: 'data-agy-target',
-      });
+      const hasDbg = await ensureDebugger(tab.tabId);
+      const value = params.value == null ? '' : String(params.value);
+      const targeted = Boolean(params.uid || params.selector || params.text);
+      const clear = params.clear ?? targeted;
+      let loc = null;
+      let note = '';
+      if (targeted) {
+        loc = await locateAndAnimate(tab.tabId, {
+          uid: params.uid,
+          selector: params.selector,
+          text: params.text,
+          label: `Filling ${params.uid || params.text || 'field'}`,
+          clickAnim: true,
+          markAttr: 'data-agy-target',
+          forInput: true,
+        });
+      }
+      const kind = loc?.kind || 'focused';
+      let typeIt = kind === 'editable' || kind === 'focused' || kind === 'other' || Boolean(params.typing);
 
-      await chrome.scripting.executeScript({
-        target: {tabId: tab.tabId},
-        func: (val, shouldClear) => {
-          const el = document.querySelector('[data-agy-target="1"]');
-          if (!el) return;
-          el.focus();
-          if (el.tagName.toLowerCase() === 'select') {
-            el.value = val;
-            el.dispatchEvent(new Event('change', {bubbles: true}));
-            return;
-          }
-          if (el.isContentEditable) {
-            if (shouldClear) el.textContent = '';
-            document.execCommand('insertText', false, val);
+      if (kind === 'select') {
+        const r = await execIn(
+          tab.tabId,
+          val => {
+            const el = window.__agyDom.one('[data-agy-target="1"]');
+            const v = val.trim().toLowerCase();
+            const opts = Array.from(el.options);
+            const opt =
+              opts.find(o => o.value === val) ||
+              opts.find(o => o.text.trim().toLowerCase() === v) ||
+              opts.find(o => o.text.trim().toLowerCase().includes(v));
+            if (!opt) return {ok: false, options: opts.slice(0, 40).map(o => o.text.trim())};
+            el.value = opt.value;
             el.dispatchEvent(new Event('input', {bubbles: true}));
-            return;
-          }
-          const proto =
-            el.tagName.toLowerCase() === 'textarea'
-              ? HTMLTextAreaElement.prototype
-              : HTMLInputElement.prototype;
-          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-          const nextVal = shouldClear ? val : `${el.value || ''}${val}`;
-          if (setter) setter.call(el, nextVal);
-          else el.value = nextVal;
-          el.dispatchEvent(new Event('input', {bubbles: true}));
-          el.dispatchEvent(new Event('change', {bubbles: true}));
-        },
-        args: [params.value, params.clear !== false],
-      });
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return {ok: true, text: opt.text.trim()};
+          },
+          [value],
+        );
+        if (!r.ok) throw new Error(`No option "${value}". Options: ${r.options.join(' | ')}`);
+        note = ` -> "${r.text}"`;
+      } else if (kind === 'check') {
+        const want = /^(true|on|yes|1|checked|check)$/i.test(value);
+        if (loc.checked !== want) {
+          if (hasDbg) await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
+          else await execIn(tab.tabId, () => window.__agyDom.one('[data-agy-target="1"]')?.click());
+        }
+        note = want ? ' (checked)' : ' (unchecked)';
+      } else if (kind === 'text' && !typeIt) {
+        const ok = await execIn(
+          tab.tabId,
+          (val, shouldClear) => {
+            const el = window.__agyDom.one('[data-agy-target="1"]');
+            if (!el) return false;
+            el.focus();
+            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            const nextVal = shouldClear ? val : `${el.value || ''}${val}`;
+            if (setter) setter.call(el, nextVal);
+            else el.value = nextVal;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return el.value === nextVal;
+          },
+          [value, clear],
+        );
+        // Some frameworks reject programmatic values; type it for real instead.
+        if (!ok) typeIt = true;
+      }
+
+      if (typeIt && kind !== 'select' && kind !== 'check') {
+        if (!hasDbg) throw new Error('Typing needs the debugger (close DevTools on this tab).');
+        if (loc) {
+          await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
+          await execIn(
+            tab.tabId,
+            shouldClear => {
+              const el = window.__agyDom.one('[data-agy-target="1"]');
+              if (!el) return;
+              if (document.activeElement !== el && !el.contains(document.activeElement)) el.focus();
+              const doc = el.ownerDocument;
+              if (typeof el.select === 'function' && 'value' in el) {
+                if (shouldClear) el.select();
+                else el.setSelectionRange?.(el.value.length, el.value.length);
+                return;
+              }
+              const range = doc.createRange();
+              range.selectNodeContents(el);
+              if (!shouldClear) range.collapse(false);
+              const sel = doc.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+            },
+            [clear],
+          );
+        } else if (clear) {
+          await pressCombo(tab.tabId, 'ctrl+a');
+        }
+        if (value) await typeText(tab.tabId, value, Boolean(params.typing));
+        else if (clear) await pressCombo(tab.tabId, 'Backspace');
+      }
 
       if (params.submit) {
-        const hasDbg = await ensureDebugger(tab.tabId);
-        if (hasDbg) {
-          await sendCdp(tab.tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyDown',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-          });
-          await sendCdp(tab.tabId, 'Input.dispatchKeyEvent', {
-            type: 'keyUp',
-            key: 'Enter',
-            code: 'Enter',
-            windowsVirtualKeyCode: 13,
-          });
-        } else {
-          await chrome.scripting.executeScript({
-            target: {tabId: tab.tabId},
-            func: () => {
-              const el = document.querySelector('[data-agy-target="1"]');
-              el?.form?.requestSubmit?.();
-            },
-          });
+        if (hasDbg) await pressCombo(tab.tabId, 'Enter');
+        else {
+          await execIn(tab.tabId, () => window.__agyDom.one('[data-agy-target="1"]')?.form?.requestSubmit?.());
         }
-        await new Promise(r => setTimeout(r, 200));
+        await sleep(200);
         await waitForTabReady(tab.tabId, 8000);
       }
 
       const fresh = await chrome.tabs.get(tab.tabId);
-      const snap = params.withSnapshot
-        ? await buildPageSnapshot(tab.tabId, 60).catch(() => null)
-        : null;
-      return {label: loc.label, url: fresh.url || '', snapshot: snap};
+      const snap = params.withSnapshot ? await buildPageSnapshot(tab.tabId, 60).catch(() => null) : null;
+      return {label: loc?.label || 'focused element', note, url: fresh.url || '', snapshot: snap};
     }
     case 'search': {
       // Load the results page directly: one navigation instead of
@@ -959,7 +1277,7 @@ async function dispatchCommand(method, params) {
     case 'upload': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
       await prepTab(tab.tabId);
-      await locateAndAnimate(tab.tabId, {
+      const loc = await locateAndAnimate(tab.tabId, {
         uid: params.uid,
         selector: params.selector || (params.uid ? null : 'input[type="file"]'),
         label: `Uploading ${params.filePaths.map(p => p.split(/[\\/]/).pop()).join(', ')}`,
@@ -967,94 +1285,125 @@ async function dispatchCommand(method, params) {
         markAttr: 'data-agy-upload',
       });
       const hasDbg = await ensureDebugger(tab.tabId);
-      if (!hasDbg) {
-        throw new Error('Could not attach chrome.debugger for file upload.');
+      if (!hasDbg) throw new Error('Could not attach chrome.debugger for file upload.');
+      if (loc.tag === 'input' && loc.type === 'file') {
+        const {root} = await sendCdp(tab.tabId, 'DOM.getDocument', {depth: -1, pierce: true});
+        let {nodeId} = await sendCdp(tab.tabId, 'DOM.querySelector', {nodeId: root.nodeId, selector: '[data-agy-upload="1"]'});
+        if (!nodeId) {
+          // Inside a shadow root or iframe: search the whole tree.
+          const {searchId, resultCount} = await sendCdp(tab.tabId, 'DOM.performSearch', {query: '[data-agy-upload="1"]'});
+          if (resultCount) ({nodeIds: [nodeId]} = await sendCdp(tab.tabId, 'DOM.getSearchResults', {searchId, fromIndex: 0, toIndex: 1}));
+          await sendCdp(tab.tabId, 'DOM.discardSearchResults', {searchId}).catch(() => {});
+        }
+        if (!nodeId) throw new Error('File input element disappeared before upload.');
+        await sendCdp(tab.tabId, 'DOM.setFileInputFiles', {nodeId, files: params.filePaths});
+      } else {
+        // A drop zone, not an <input type=file>: drop the files onto it.
+        const data = {items: [], files: params.filePaths, dragOperationsMask: 1};
+        for (const type of ['dragEnter', 'dragOver', 'drop']) {
+          await sendCdp(tab.tabId, 'Input.dispatchDragEvent', {type, x: loc.rect.cx, y: loc.rect.cy, data});
+        }
       }
-      const {root} = await sendCdp(tab.tabId, 'DOM.getDocument', {depth: -1});
-      const {nodeId} = await sendCdp(tab.tabId, 'DOM.querySelector', {
-        nodeId: root.nodeId,
-        selector: '[data-agy-upload="1"]',
-      });
-      if (!nodeId) {
-        throw new Error('File input element disappeared before upload.');
-      }
-      await sendCdp(tab.tabId, 'DOM.setFileInputFiles', {
-        nodeId,
-        files: params.filePaths,
-      });
       await ensureOverlay(tab.tabId, 'Antigravity • File uploaded ✔');
-      return {filePaths: params.filePaths};
+      return {filePaths: params.filePaths, dropped: !(loc.tag === 'input' && loc.type === 'file')};
     }
     case 'scroll': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
-      await ensureOverlay(tab.tabId, `Scrolling ${params.direction}...`);
-      await chrome.scripting.executeScript({
-        target: {tabId: tab.tabId},
-        func: (dir, px) => {
-          const b = 'instant';
-          if (dir === 'top') window.scrollTo({top: 0, behavior: b});
-          else if (dir === 'bottom')
-            window.scrollTo({top: document.documentElement.scrollHeight, behavior: b});
-          else if (dir === 'up') window.scrollBy({top: -px, behavior: b});
-          else window.scrollBy({top: px, behavior: b});
+      const px = params.pixels || 600;
+      const targeted = params.uid || params.selector || typeof params.x === 'number';
+      const dir = params.direction || (targeted ? undefined : 'down');
+      if (targeted && !dir) {
+        const loc = await locateAndAnimate(tab.tabId, {uid: params.uid, selector: params.selector, label: 'Scrolling into view', clickAnim: false});
+        return {direction: 'into view', label: loc.label};
+      }
+      const delta = {down: [0, px], up: [0, -px], right: [px, 0], left: [-px, 0], bottom: [0, 1e7], top: [0, -1e7]}[dir];
+      let loc = null;
+      if (targeted) {
+        loc = await locateAndAnimate(tab.tabId, {
+          uid: params.uid,
+          selector: params.selector,
+          x: params.x,
+          y: params.y,
+          label: `Scrolling ${dir}`,
+          clickAnim: false,
+          markAttr: 'data-agy-target',
+        });
+      } else {
+        await ensureOverlay(tab.tabId, `Scrolling ${dir}...`);
+      }
+      // Scrolls the page, or (if the page itself can't move, as in Gmail/Slack and
+      // many SPAs) the panel under the target / the middle of the screen.
+      const r = await execIn(
+        tab.tabId,
+        (dx, dy, targeted, px, py) => {
+          const D = window.__agyDom;
+          const se = document.scrollingElement || document.documentElement;
+          const tryScroll = el => {
+            const before = [el.scrollLeft, el.scrollTop];
+            el.scrollBy({left: dx, top: dy, behavior: 'instant'});
+            return el.scrollLeft !== before[0] || el.scrollTop !== before[1];
+          };
+          let start = null;
+          if (targeted) start = D.one('[data-agy-target="1"]') || (typeof px === 'number' ? D.atPoint(px, py) : null);
+          if (!start && tryScroll(se)) return {y: Math.round(se.scrollTop), height: se.scrollHeight};
+          if (!start) start = D.atPoint(innerWidth / 2, innerHeight / 2);
+          for (const el of D.scrollChain(start)) {
+            if (tryScroll(el)) {
+              return el === se
+                ? {y: Math.round(se.scrollTop), height: se.scrollHeight}
+                : {inner: true, y: Math.round(el.scrollTop), height: el.scrollHeight};
+            }
+          }
+          return {moved: false, y: Math.round(se.scrollTop), height: se.scrollHeight};
         },
-        args: [params.direction, params.pixels || 600],
-      });
-      await new Promise(r => setTimeout(r, 60));
-      return {direction: params.direction};
+        [delta[0], delta[1], Boolean(targeted), params.x ?? null, params.y ?? null],
+      );
+      await sleep(60);
+      return {direction: dir, label: loc?.label, ...r};
     }
     case 'press': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
-      const hasDbg = await ensureDebugger(tab.tabId);
-      if (hasDbg) {
-        const keyCode = params.key === 'Enter' ? 13 : params.key === 'Escape' ? 27 : params.key === 'Tab' ? 9 : 0;
-        await sendCdp(tab.tabId, 'Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key: params.key,
-          code: params.key,
-          ...(keyCode ? {windowsVirtualKeyCode: keyCode} : {}),
-        });
-        await sendCdp(tab.tabId, 'Input.dispatchKeyEvent', {
-          type: 'keyUp',
-          key: params.key,
-          code: params.key,
-          ...(keyCode ? {windowsVirtualKeyCode: keyCode} : {}),
-        });
-        await new Promise(r => setTimeout(r, 300));
-      }
+      if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger to press keys.');
+      await pressKeys(tab.tabId, params.key, Math.min(Math.max(Number(params.repeat) || 1, 1), 100));
+      await settle(tab.tabId);
       return {key: params.key};
     }
     case 'read': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
       await ensureOverlay(tab.tabId, 'Reading page content...');
-      const [{result}] = await chrome.scripting.executeScript({
-        target: {tabId: tab.tabId},
-        func: limit => {
-          const text = (document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
-          return {
-            title: document.title,
-            url: location.href,
-            text: text.slice(0, limit),
-            truncated: text.length > limit,
-          };
+      return await execIn(
+        tab.tabId,
+        (limit, uid, sel, all) => {
+          const D = window.__agyDom;
+          let root = uid ? D.byUid(uid) : sel ? D.one(sel) : null;
+          let scope = root ? 'element' : 'page';
+          if (!root && !all) {
+            // Article first, like a reader view; all=true for the whole page.
+            const main = document.querySelector('main, [role="main"], article');
+            if (main && (main.innerText || '').trim().length > 300) {
+              root = main;
+              scope = 'main';
+            }
+          }
+          const text = ((root || document.body)?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+          return {title: document.title, url: location.href, scope, text: text.slice(0, limit), truncated: text.length > limit};
         },
-        args: [params.maxChars || 8000],
-      });
-      return result;
+        [params.maxChars || 8000, params.uid || null, params.selector || null, Boolean(params.all)],
+      );
     }
     case 'eval': {
       const tab = await resolveGroupTab(params.tabId, groupTitle);
-      const hasDbg = await ensureDebugger(tab.tabId);
-      if (!hasDbg) {
-        throw new Error('Could not attach debugger for JS eval.');
+      if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger for JS eval.');
+      const opts = {returnByValue: true, awaitPromise: true, userGesture: true};
+      // REPL mode: statements, const/let and top-level await all work; the last
+      // expression is the result. A function expression is called.
+      let res = await sendCdp(tab.tabId, 'Runtime.evaluate', {expression: params.expression, replMode: true, ...opts});
+      if (!res.exceptionDetails && res.result?.type === 'function') {
+        res = await sendCdp(tab.tabId, 'Runtime.evaluate', {expression: `(${params.expression})()`, ...opts});
       }
-      const res = await sendCdp(tab.tabId, 'Runtime.evaluate', {
-        expression: `(() => { const v = (${params.expression}); return typeof v === 'function' ? v() : v; })()`,
-        returnByValue: true,
-        awaitPromise: true,
-      });
       if (res.exceptionDetails) {
-        throw new Error(res.exceptionDetails.text || 'Evaluation failed');
+        const d = res.exceptionDetails;
+        throw new Error(d.exception?.description || d.text || 'Evaluation failed');
       }
       return res.result?.value ?? null;
     }
@@ -1072,6 +1421,146 @@ async function dispatchCommand(method, params) {
     }
     case 'setMode': {
       return {background: backgroundMode};
+    }
+    case 'drag': {
+      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      await prepTab(tab.tabId);
+      if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger for drag.');
+      const where = async (spec, label) => {
+        const m = /^\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$/.exec(String(spec));
+        if (m) return await locateAndAnimate(tab.tabId, {x: Number(m[1]), y: Number(m[2]), label, clickAnim: false});
+        const isUid = /^e\d+$/.test(String(spec));
+        return await locateAndAnimate(tab.tabId, {
+          uid: isUid ? spec : undefined,
+          selector: isUid ? undefined : spec,
+          label,
+          clickAnim: false,
+        });
+      };
+      let a = await where(params.from, 'Dragging');
+      const b = await where(params.to, 'Dropping');
+      if (b.scrolled) a = await where(params.from, 'Dragging');
+      const from = {x: a.rect.cx, y: a.rect.cy};
+      const to = {x: b.rect.cx, y: b.rect.cy};
+      dragData.delete(tab.tabId);
+      await sendCdp(tab.tabId, 'Input.setInterceptDrags', {enabled: true}).catch(() => {});
+      try {
+        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...from});
+        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', ...from, button: 'left', buttons: 1, clickCount: 1});
+        const steps = 12;
+        for (let i = 1; i <= steps; i++) {
+          await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: from.x + ((to.x - from.x) * i) / steps,
+            y: from.y + ((to.y - from.y) * i) / steps,
+            button: 'left',
+            buttons: 1,
+          });
+          await sleep(16);
+        }
+        await sleep(50);
+        const data = dragData.get(tab.tabId);
+        if (data) {
+          // HTML5 drag and drop (draggable=true lists, kanban boards).
+          for (const type of ['dragEnter', 'dragOver', 'drop']) {
+            await sendCdp(tab.tabId, 'Input.dispatchDragEvent', {type, ...to, data});
+          }
+        }
+        await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', ...to, button: 'left', buttons: 0, clickCount: 1});
+      } finally {
+        await sendCdp(tab.tabId, 'Input.setInterceptDrags', {enabled: false}).catch(() => {});
+      }
+      await settle(tab.tabId);
+      const snap = params.withSnapshot === false ? null : await buildPageSnapshot(tab.tabId, 60);
+      return {from: a.label, to: b.label, html5: dragData.has(tab.tabId), snapshot: snap};
+    }
+    case 'wait': {
+      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      const start = Date.now();
+      if (!params.text && !params.selector) {
+        await sleep(Math.min(params.ms ?? 1000, 30000));
+        return {ok: true, ms: Date.now() - start};
+      }
+      const timeout = Math.min(params.timeout ?? 10000, 60000);
+      for (;;) {
+        const present = await execIn(
+          tab.tabId,
+          (txt, sel) => {
+            if (sel) {
+              const D = window.__agyDom;
+              try {
+                return Boolean(D ? D.one(sel) : document.querySelector(sel));
+              } catch {
+                return false;
+              }
+            }
+            return (document.body?.innerText || '').toLowerCase().includes(txt.toLowerCase());
+          },
+          [params.text || '', params.selector || null],
+        ).catch(() => false);
+        if (present !== Boolean(params.gone)) {
+          const snap = params.withSnapshot ? await buildPageSnapshot(tab.tabId, 60).catch(() => null) : null;
+          return {ok: true, ms: Date.now() - start, snapshot: snap};
+        }
+        if (Date.now() - start > timeout) return {ok: false, ms: Date.now() - start};
+        await sleep(150);
+      }
+    }
+    case 'viewport': {
+      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger.');
+      // Emulated per tab: the user's real window is never resized.
+      if (params.reset) {
+        await sendCdp(tab.tabId, 'Emulation.clearDeviceMetricsOverride');
+        await sendCdp(tab.tabId, 'Emulation.setTouchEmulationEnabled', {enabled: false}).catch(() => {});
+        return {reset: true};
+      }
+      await sendCdp(tab.tabId, 'Emulation.setDeviceMetricsOverride', {
+        width: Math.round(params.width),
+        height: Math.round(params.height),
+        deviceScaleFactor: params.mobile ? 2 : 0,
+        mobile: Boolean(params.mobile),
+      });
+      await sendCdp(tab.tabId, 'Emulation.setTouchEmulationEnabled', {enabled: Boolean(params.mobile)}).catch(() => {});
+      return {width: params.width, height: params.height, mobile: Boolean(params.mobile)};
+    }
+    case 'logs': {
+      const tab = await resolveGroupTab(params.tabId, groupTitle);
+      if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger.');
+      const limit = Math.min(params.limit || 50, 300);
+      let re = null;
+      if (params.pattern) {
+        try {
+          re = new RegExp(params.pattern, 'i');
+        } catch {
+          re = new RegExp(params.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        }
+      }
+      if (params.kind === 'network') {
+        let rows = [...netOf(tab.tabId).values()];
+        if (re) rows = rows.filter(r => re.test(r.url) || re.test(r.method) || re.test(String(r.status)));
+        if (params.onlyErrors) rows = rows.filter(r => typeof r.status !== 'number' || r.status >= 400);
+        const total = rows.length;
+        const lines = rows.slice(-limit).map(r => {
+          const kb = r.size ? ` ${Math.max(1, Math.round(r.size / 1024))}KB` : '';
+          return `${r.status} ${r.method} ${r.type} ${r.url.slice(0, 160)}${kb}`;
+        });
+        if (params.clear) netOf(tab.tabId).clear();
+        return {lines, total};
+      }
+      if (!consoleOn.has(tab.tabId)) {
+        // Enabling Runtime replays the console messages the page already logged.
+        consoleOn.add(tab.tabId);
+        await sendCdp(tab.tabId, 'Runtime.enable').catch(() => {});
+        await sleep(150);
+      }
+      let rows = consoleLog.get(tab.tabId) || [];
+      if (params.onlyErrors) rows = rows.filter(r => /^(error|exception|assert)$/.test(r.level));
+      if (re) rows = rows.filter(r => re.test(r.text) || re.test(r.level));
+      const total = rows.length;
+      const lines = rows.slice(-limit).map(r => `${r.level}: ${r.text}`);
+      if (params.clear) consoleLog.delete(tab.tabId);
+      return {lines, total};
     }
     case 'closeTab': {
       return await closeTab(params.tabId, groupTitle);

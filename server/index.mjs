@@ -312,6 +312,7 @@ function elementLine(el) {
   if (el.label) line += ` "${el.label}"`;
   if (el.value) line += ` =${JSON.stringify(el.value)}`;
   if (el.href && el.href !== '#') line += ` ->${el.href}`;
+  if (el.state) line += ` (${el.state})`;
   return line;
 }
 
@@ -321,7 +322,7 @@ function formatSnapshot(snap, {mode = 'full', key} = {}) {
   const cacheKey = key ?? 'active';
   const prev = lastSnapshots.get(cacheKey);
   lastSnapshots.set(cacheKey, {url: snap.url, lines});
-  const header = `${snap.title || ''}\n${snap.url || ''}${snap.dialogs ? `\n${snap.dialogs.join('\n')}` : ''}`;
+  const header = `${snap.title || ''}\n${snap.url || ''}${snap.dialogs ? `\n${snap.dialogs.join('\n')}` : ''}${snap.matches !== undefined ? `\n${snap.matches} match(es)` : ''}`;
 
   if (mode === 'diff' && prev && prev.url === snap.url) {
     const added = [];
@@ -369,7 +370,7 @@ function saveImage(base64, format, name) {
 // MCP tools. Descriptions are kept short on purpose: every tool schema is sent
 // to the model on every turn.
 // ---------------------------------------------------------------------------
-const server = new McpServer({name: 'agy-in-chrome', version: '2.0.0'});
+const server = new McpServer({name: 'agy-in-chrome', version: '2.1.0'});
 
 server.registerTool(
   'pilot_start',
@@ -445,7 +446,10 @@ server.registerTool(
 
 server.registerTool(
   'pilot_navigate',
-  {description: 'Navigate an agent tab to a URL. Returns the page snapshot.', inputSchema: {url: z.string(), tabId: tabIdArg}},
+  {
+    description: 'Navigate an agent tab. Returns the page snapshot.',
+    inputSchema: {url: z.string().describe('URL, or back / forward / reload.'), tabId: tabIdArg},
+  },
   async ({url, tabId}) => {
     await requireBridge();
     const res = await callExtensionBridge('navigate', {url, tabId});
@@ -474,82 +478,97 @@ server.registerTool(
 server.registerTool(
   'pilot_snapshot',
   {
-    description: 'List interactive elements as [uid] lines (uids stay stable on the page).',
+    description:
+      'List interactive elements as [uid] lines (stable uids; sees shadow DOM and same-origin iframes). query= finds elements by words, best first.',
     inputSchema: {
+      query: z.string().optional().describe('e.g. "login button", "search box".'),
       viewportOnly: z.boolean().optional(),
-      maxElements: z.number().optional().describe('Default 60.'),
+      maxElements: z.number().optional().describe('Default 60 (20 with query).'),
       tabId: tabIdArg,
     },
   },
-  async ({maxElements = 60, viewportOnly, tabId}) => {
+  async ({query, maxElements, viewportOnly, tabId}) => {
     await requireBridge();
-    const snap = await callExtensionBridge('snapshot', {maxElements, viewportOnly, tabId});
-    return text(formatSnapshot(snap));
+    const snap = await callExtensionBridge('snapshot', {query, maxElements: maxElements ?? (query ? 20 : 60), viewportOnly, tabId});
+    // Filtered results must not replace the cached full snapshot used for diffs.
+    return text(formatSnapshot(snap, query ? {key: 'find'} : {}));
   },
 );
+
+const targetArgs = {
+  uid: z.string().optional(),
+  selector: z.string().optional(),
+  text: z.string().optional().describe('Visible text/label to match.'),
+};
 
 server.registerTool(
   'pilot_click',
   {
-    description: 'Move the visible cursor to an element and click it.',
+    description: 'Click (or hover) an element, or a point x,y in viewport CSS px from a screenshot.',
     inputSchema: {
-      uid: z.string().optional(),
-      selector: z.string().optional(),
-      text: z.string().optional().describe('Visible text to match.'),
+      ...targetArgs,
+      x: z.number().optional(),
+      y: z.number().optional(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      clicks: z.number().optional().describe('2 = double, 3 = triple.'),
+      modifiers: z.string().optional().describe('e.g. "ctrl+shift".'),
+      hover: z.boolean().optional().describe('Move there without clicking.'),
       snapshot: snapshotMode,
       tabId: tabIdArg,
     },
   },
-  async ({uid, selector, text: t, tabId, snapshot = 'diff'}) => {
-    const label = undefined;
+  async ({snapshot = 'diff', ...args}) => {
     await requireBridge();
-    const res = await callExtensionBridge('click', {
-      uid,
-      selector,
-      text: t,
-      label,
-      tabId,
-      withSnapshot: snapshot !== 'none',
-    });
-    return outputForAction(res, snapshot, `clicked "${res.clickedLabel}"`);
+    const res = await callExtensionBridge('click', {...args, withSnapshot: snapshot !== 'none'});
+    if (res.note) return text(`"${res.clickedLabel}" is a dropdown; ${res.note}`);
+    return outputForAction(res, snapshot, `${args.hover ? 'hovered' : 'clicked'} "${res.clickedLabel}"`);
   },
 );
 
 server.registerTool(
   'pilot_fill',
   {
-    description: 'Type a value into a field (optionally press Enter).',
+    description:
+      'Set a field: text input, rich editor, select (option text), checkbox/radio (true/false). No target = type into the focused element.',
     inputSchema: {
       value: z.string(),
-      uid: z.string().optional(),
-      selector: z.string().optional(),
-      text: z.string().optional().describe('Label or placeholder to match.'),
-      clear: z.boolean().optional().describe('Replace existing value (default true).'),
-      submit: z.boolean().optional(),
+      ...targetArgs,
+      clear: z.boolean().optional().describe('Replace existing text (default true with a target).'),
+      submit: z.boolean().optional().describe('Press Enter after.'),
+      typing: z.boolean().optional().describe('Real key-by-key typing (autocomplete fields).'),
       snapshot: z.enum(['diff', 'full', 'none']).optional().describe('Default none.'),
       tabId: tabIdArg,
     },
   },
-  async ({value, uid, selector, text: t, clear = true, submit = false, tabId, snapshot = 'none'}) => {
+  async ({snapshot = 'none', ...args}) => {
     await requireBridge();
-    const res = await callExtensionBridge('fill', {
-      value,
-      uid,
-      selector,
-      text: t,
-      clear,
-      submit,
-      tabId,
-      withSnapshot: snapshot !== 'none',
-    });
-    return outputForAction(res, snapshot, `filled "${res.label}"`);
+    const res = await callExtensionBridge('fill', {...args, withSnapshot: snapshot !== 'none'});
+    return outputForAction(res, snapshot, `filled "${res.label}"${res.note || ''}`);
+  },
+);
+
+server.registerTool(
+  'pilot_drag',
+  {
+    description: 'Drag from one element/point to another (sliders, sortable lists, kanban, canvas).',
+    inputSchema: {
+      from: z.string().describe('uid, CSS selector, or "x,y".'),
+      to: z.string().describe('uid, CSS selector, or "x,y".'),
+      snapshot: snapshotMode,
+      tabId: tabIdArg,
+    },
+  },
+  async ({from, to, snapshot = 'diff', tabId}) => {
+    await requireBridge();
+    const res = await callExtensionBridge('drag', {from, to, tabId, withSnapshot: snapshot !== 'none'});
+    return outputForAction(res, snapshot, `dragged "${res.from}" -> "${res.to}"`);
   },
 );
 
 server.registerTool(
   'pilot_upload',
   {
-    description: 'Attach local files to a file input without opening the OS file dialog.',
+    description: 'Attach local files to a file input or drop them on a drop zone (no OS file dialog).',
     inputSchema: {
       filePaths: z.array(z.string()).min(1).describe('Absolute paths.'),
       uid: z.string().optional(),
@@ -559,68 +578,154 @@ server.registerTool(
   },
   async ({filePaths, uid, selector, tabId}) => {
     await requireBridge();
-    await callExtensionBridge('upload', {filePaths, uid, selector, tabId});
-    return text(`uploaded ${filePaths.length} file(s)`);
+    const res = await callExtensionBridge('upload', {filePaths, uid, selector, tabId});
+    return text(`${res.dropped ? 'dropped' : 'uploaded'} ${filePaths.length} file(s)`);
   },
 );
 
 server.registerTool(
   'pilot_scroll',
   {
-    description: 'Scroll an agent tab.',
+    description:
+      'Scroll the page, or the panel under uid/x,y (mouse wheel). uid without direction = scroll it into view.',
     inputSchema: {
-      direction: z.enum(['down', 'up', 'top', 'bottom']),
-      pixels: z.number().optional(),
+      direction: z.enum(['down', 'up', 'left', 'right', 'top', 'bottom']).optional(),
+      pixels: z.number().optional().describe('Default 600.'),
+      uid: z.string().optional(),
+      selector: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
       tabId: tabIdArg,
     },
   },
-  async ({direction, pixels = 600, tabId}) => {
+  async args => {
     await requireBridge();
-    await callExtensionBridge('scroll', {direction, pixels, tabId});
-    return text(`scrolled ${direction}`);
+    const res = await callExtensionBridge('scroll', args);
+    if (res.direction === 'into view') return text(`scrolled "${res.label}" into view`);
+    if (res.moved === false) return text(`can't scroll ${res.direction} (already at the end)`);
+    const what = res.inner ? ` panel${res.label ? ` "${res.label}"` : ''}` : '';
+    return text(`scrolled${what} ${res.direction} (at ${res.y}/${res.height}px)`);
   },
 );
 
 server.registerTool(
   'pilot_press',
-  {description: 'Press a key (Enter, Tab, Escape...).', inputSchema: {key: z.string(), tabId: tabIdArg}},
-  async ({key, tabId}) => {
+  {
+    description: 'Press keys in the agent tab.',
+    inputSchema: {
+      key: z.string().describe('Space-separated keys/combos: "Enter", "ctrl+a Backspace", "ArrowDown".'),
+      repeat: z.number().optional(),
+      tabId: tabIdArg,
+    },
+  },
+  async ({key, repeat, tabId}) => {
     await requireBridge();
-    await callExtensionBridge('press', {key, tabId});
-    return text(`pressed ${key}`);
+    await callExtensionBridge('press', {key, repeat, tabId});
+    return text(`pressed ${key}${repeat > 1 ? ` x${repeat}` : ''}`);
   },
 );
 
 server.registerTool(
   'pilot_read',
   {
-    description: 'Read page text. Prefer find= to get only matching lines.',
+    description: 'Read page text (main article first). Prefer find= to get only matching lines.',
     inputSchema: {
       find: z.string().optional().describe('Comma-separated words.'),
+      uid: z.string().optional().describe('Only this element.'),
+      all: z.boolean().optional().describe('Whole page, not just main content.'),
       maxChars: z.number().optional().describe('Default 4000.'),
       tabId: tabIdArg,
     },
   },
-  async ({maxChars = 4000, find, tabId}) => {
+  async ({maxChars = 4000, find, uid, all, tabId}) => {
     await requireBridge();
-    const data = await callExtensionBridge('read', {maxChars: find ? 200000 : maxChars, tabId});
+    const data = await callExtensionBridge('read', {maxChars: find ? 200000 : maxChars, uid, all: all || Boolean(find), tabId});
     let body = data.text;
     if (find) {
       const words = find.split(',').map(w => w.trim().toLowerCase()).filter(Boolean);
       const hits = body.split('\n').filter(l => words.some(w => l.toLowerCase().includes(w)));
       body = hits.join('\n').slice(0, maxChars) || '(no matching lines)';
     }
-    return text(`${data.title}\n${data.url}\n\n${body}${!find && data.truncated ? '\n...[truncated]' : ''}`);
+    const scope = data.scope === 'main' ? ' [main content; all=true for whole page]' : '';
+    return text(`${data.title}\n${data.url}${scope}\n\n${body}${!find && data.truncated ? '\n...[truncated]' : ''}`);
   },
 );
 
 server.registerTool(
   'pilot_eval',
-  {description: 'Evaluate JavaScript in an agent tab and return the JSON result.', inputSchema: {expression: z.string(), tabId: tabIdArg}},
+  {
+    description: 'Run JavaScript in the agent tab (statements, await OK; last expression is returned as JSON).',
+    inputSchema: {expression: z.string(), tabId: tabIdArg},
+  },
   async ({expression, tabId}) => {
     await requireBridge();
     const result = await callExtensionBridge('eval', {expression, tabId});
     return text(JSON.stringify(result ?? null));
+  },
+);
+
+server.registerTool(
+  'pilot_wait',
+  {
+    description: 'Wait until text/selector appears (or is gone), or for ms. Faster than fixed sleeps.',
+    inputSchema: {
+      text: z.string().optional(),
+      selector: z.string().optional(),
+      gone: z.boolean().optional(),
+      ms: z.number().optional(),
+      timeout: z.number().optional().describe('Default 10000.'),
+      snapshot: z.enum(['diff', 'full', 'none']).optional().describe('Default diff.'),
+      tabId: tabIdArg,
+    },
+  },
+  async ({snapshot = 'diff', ...args}) => {
+    await requireBridge();
+    const res = await callExtensionBridge('wait', {...args, withSnapshot: snapshot !== 'none'});
+    const what = args.text || args.selector ? `"${args.text || args.selector}"${args.gone ? ' gone' : ''}` : `${res.ms}ms`;
+    if (!res.ok) return text(`timeout after ${res.ms}ms waiting for ${what}`);
+    return outputForAction(res, snapshot, `ok ${what} (${res.ms}ms)`);
+  },
+);
+
+server.registerTool(
+  'pilot_logs',
+  {
+    description: 'Console messages or network requests of the agent tab (current site). Use pattern to filter.',
+    inputSchema: {
+      kind: z.enum(['console', 'network']).optional().describe('Default console.'),
+      pattern: z.string().optional().describe('Regex on text/URL.'),
+      onlyErrors: z.boolean().optional(),
+      clear: z.boolean().optional(),
+      limit: z.number().optional().describe('Default 50.'),
+      tabId: tabIdArg,
+    },
+  },
+  async args => {
+    await requireBridge();
+    const res = await callExtensionBridge('logs', args);
+    if (!res.lines.length) return text(`no ${args.kind || 'console'} entries${args.pattern ? ` matching ${args.pattern}` : ''}`);
+    const more = res.total > res.lines.length ? `(${res.total - res.lines.length} earlier omitted)\n` : '';
+    return text(more + res.lines.join('\n'));
+  },
+);
+
+server.registerTool(
+  'pilot_viewport',
+  {
+    description: 'Emulate a screen size in the agent tab only (your window is not resized). reset=true to undo.',
+    inputSchema: {
+      width: z.number().optional(),
+      height: z.number().optional(),
+      mobile: z.boolean().optional(),
+      reset: z.boolean().optional(),
+      tabId: tabIdArg,
+    },
+  },
+  async args => {
+    await requireBridge();
+    if (!args.reset && !(args.width && args.height)) throw new Error('Give width and height, or reset=true.');
+    const res = await callExtensionBridge('viewport', args);
+    return text(res.reset ? 'viewport reset' : `viewport ${res.width}x${res.height}${res.mobile ? ' mobile' : ''}`);
   },
 );
 
@@ -632,6 +737,7 @@ server.registerTool(
     inputSchema: {
       fullPage: z.boolean().optional(),
       uid: z.string().optional().describe('Only this element.'),
+      region: z.array(z.number()).length(4).optional().describe('Zoom into [x0,y0,x1,y1] viewport px.'),
       png: z.boolean().optional().describe('PNG instead of JPEG.'),
       maxWidth: z.number().optional(),
       inline: z.boolean().optional().describe('Also show it to you (small JPEG).'),
@@ -640,22 +746,27 @@ server.registerTool(
       tabId: tabIdArg,
     },
   },
-  async ({fullPage, uid, png, maxWidth, inline, clean, name, tabId}) => {
+  async ({fullPage, uid, region, png, maxWidth, inline, clean, name, tabId}) => {
     await requireBridge();
     const selector = undefined;
     const format = png ? 'png' : 'jpeg';
     const quality = 85;
-    const res = await callExtensionBridge('screenshot', {fullPage, uid, selector, format, quality, maxWidth, clean, tabId});
+    const res = await callExtensionBridge('screenshot', {fullPage, uid, region, selector, format, quality, maxWidth, clean, tabId});
     const file = saveImage(res.base64, res.format, name);
     const kb = Math.round((res.base64.length * 3) / 4 / 1024);
     const content = [{type: 'text', text: `saved ${file} (${kb} KB)`}];
     if (inline) {
       // Send the model a small preview, not the full-resolution file.
       const preview =
-        format === 'jpeg' && maxWidth && maxWidth <= 1024
+        region || (format === 'jpeg' && maxWidth && maxWidth <= 1024)
           ? res
           : await callExtensionBridge('screenshot', {uid, selector, clean, format: 'jpeg', quality: 60, maxWidth: 1024, tabId});
       content.push({type: 'image', data: preview.base64, mimeType: 'image/jpeg'});
+      if (preview.viewport && preview.imgWidth) {
+        // Lets the model click what it sees: pilot_click x,y are viewport CSS px.
+        const r = Math.round((preview.cssWidth / preview.imgWidth) * 1000) / 1000;
+        content[0].text += `\nclick coords: x,y = image px × ${r}`;
+      }
     }
     return {content};
   },
@@ -668,7 +779,7 @@ server.registerTool(
       'Record an agent tab to video in the background. Only that tab is captured; the user can keep working elsewhere.',
     inputSchema: {
       tabId: tabIdArg,
-      format: z.enum(['mp4', 'webm', 'avi']).optional().describe('Default mp4.'),
+      format: z.enum(['mp4', 'webm', 'gif', 'avi']).optional().describe('Default mp4.'),
       fps: z.number().min(1).max(60).optional().describe('Default 15.'),
       maxSeconds: z.number().optional().describe('Auto-stop, default 600.'),
       name: z.string().optional(),
@@ -700,25 +811,40 @@ server.registerTool(
   },
 );
 
+const BATCH_METHODS = {
+  click: 'click',
+  hover: 'click',
+  fill: 'fill',
+  press: 'press',
+  scroll: 'scroll',
+  navigate: 'navigate',
+  wait: 'wait',
+  drag: 'drag',
+};
+
 server.registerTool(
   'pilot_batch',
   {
     description:
-      'Run several steps in one call; stops at the first error and returns one page diff at the end.',
+      'Run several steps in one call (each step takes the same args as its pilot_ tool); stops at the first error and returns one page diff.',
     inputSchema: {
       steps: z
         .array(
           z.object({
-            action: z.enum(['click', 'fill', 'press', 'scroll', 'navigate', 'wait']),
+            action: z.enum(['click', 'hover', 'fill', 'press', 'scroll', 'navigate', 'wait', 'drag']),
             uid: z.string().optional(),
             selector: z.string().optional(),
             text: z.string().optional(),
             value: z.string().optional(),
             submit: z.boolean().optional(),
             key: z.string().optional(),
-            direction: z.enum(['down', 'up', 'top', 'bottom']).optional(),
+            direction: z.enum(['down', 'up', 'left', 'right', 'top', 'bottom']).optional(),
             url: z.string().optional(),
             ms: z.number().optional(),
+            x: z.number().optional(),
+            y: z.number().optional(),
+            from: z.string().optional(),
+            to: z.string().optional(),
           }),
         )
         .min(1),
@@ -729,24 +855,16 @@ server.registerTool(
   async ({steps, snapshot = 'diff', tabId}) => {
     await requireBridge();
     const done = [];
-    for (const [i, s] of steps.entries()) {
+    for (const [i, {action, ...s}] of steps.entries()) {
       try {
-        if (s.action === 'wait') {
-          await new Promise(r => setTimeout(r, Math.min(s.ms ?? 1000, 15000)));
-        } else if (s.action === 'click') {
-          await callExtensionBridge('click', {uid: s.uid, selector: s.selector, text: s.text, tabId, withSnapshot: false});
-        } else if (s.action === 'fill') {
-          await callExtensionBridge('fill', {value: s.value ?? '', uid: s.uid, selector: s.selector, text: s.text, submit: s.submit, tabId});
-        } else if (s.action === 'press') {
-          await callExtensionBridge('press', {key: s.key || 'Enter', tabId});
-        } else if (s.action === 'scroll') {
-          await callExtensionBridge('scroll', {direction: s.direction || 'down', tabId});
-        } else if (s.action === 'navigate') {
-          await callExtensionBridge('navigate', {url: s.url, tabId});
-        }
-        done.push(`${i + 1}.${s.action} ok`);
+        const args = {...s, tabId, withSnapshot: false};
+        if (action === 'hover') args.hover = true;
+        if (action === 'press' && !args.key) args.key = 'Enter';
+        const res = await callExtensionBridge(BATCH_METHODS[action], args);
+        if (action === 'wait' && res && res.ok === false) throw new Error(`timeout after ${res.ms}ms`);
+        done.push(`${i + 1}.${action} ok`);
       } catch (err) {
-        done.push(`${i + 1}.${s.action} FAILED: ${err.message}`);
+        done.push(`${i + 1}.${action} FAILED: ${err.message}`);
         break;
       }
     }
@@ -775,6 +893,20 @@ server.registerTool(
     return text(`closed ${res.closedCount ?? 0} tab(s)`);
   },
 );
+
+// Every tool schema is resent to the model each turn; drop the "$schema" URL
+// the SDK adds to each one (~1.4k chars across all tools, no use to the model).
+const listTools = server.server._requestHandlers?.get('tools/list');
+if (listTools) {
+  server.server._requestHandlers.set('tools/list', async (req, extra) => {
+    const res = await listTools(req, extra);
+    for (const t of res.tools || []) {
+      delete t.inputSchema?.$schema;
+      delete t.outputSchema?.$schema;
+    }
+    return res;
+  });
+}
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

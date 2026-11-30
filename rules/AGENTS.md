@@ -1,14 +1,16 @@
 # Agy in Chrome rules
 
-When the user asks you to browse, search, fill forms, upload files, record or screenshot websites:
+When the user asks you to browse, search, fill forms, upload files, debug a web page, record or screenshot websites:
 
-1. Work only inside the `"Antigravity"` tab group of the user's own Chrome. Start with `pilot_start`; never touch the user's other tabs.
-2. If the user is working at the same time, call `pilot_start` with `background: true` so agent tabs stay behind their tabs.
-3. Save tokens:
-   - Call `pilot_snapshot` once per page (use `viewportOnly: true` when you only need what is on screen). uids stay valid, so do not re-snapshot before every click.
-   - Actions return only what changed (`diff`). Use `snapshot: "none"` when you do not need the page state.
-   - Chain known steps with `pilot_batch` instead of separate calls.
-   - Use `pilot_read` with `find` rather than reading the whole page.
-   - `pilot_screenshot` saves a file; only pass `inline: true` when you need to see the image.
-4. To record what you do, call `pilot_record_start` before the steps and `pilot_record_stop` after; give the user the video path.
-5. Use `pilot_upload` on file inputs instead of opening OS file dialogs. For native OS windows use `agent-desktop`.
+1. Work only inside the `"Antigravity"` tab group of the user's own Chrome. Start with `pilot_start`; never touch the user's other tabs. Agent tabs stay in the background by default so the user can keep working.
+2. Find elements cheaply: `pilot_snapshot` once per page, or `pilot_snapshot query="login button"` to get just the best matches. uids stay valid, so do not re-snapshot before every click. Snapshots include shadow DOM and same-origin iframes.
+3. Act:
+   - `pilot_click` (uid/text/selector, or x,y from a screenshot; `button`, `clicks: 2`, `modifiers`, `hover: true`).
+   - `pilot_fill` handles text inputs, rich editors, selects (option text) and checkboxes (`"true"`); with no target it types into the focused element.
+   - `pilot_press` takes combos and sequences (`"ctrl+a Backspace"`, `repeat`).
+   - `pilot_drag`, `pilot_scroll` (also scrolls inner panels), `pilot_upload` (file inputs and drop zones).
+   - `pilot_wait text=...` instead of fixed sleeps.
+4. Save tokens: actions return only what changed; use `snapshot: "none"` when you do not need it; chain known steps with `pilot_batch`; use `pilot_read find=...`; screenshots go to files, use `inline: true` only to look (and `region` to zoom).
+5. Debug with `pilot_logs` (console, or `kind: "network"`), `pilot_eval` (await OK) and `pilot_viewport` (tab-only screen size).
+6. To record what you do, call `pilot_record_start` before the steps and `pilot_record_stop` after (mp4, or `format: "gif"` to share); give the user the path.
+7. For native OS windows use `agent-desktop`.
