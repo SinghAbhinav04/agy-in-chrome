@@ -370,7 +370,7 @@ function saveImage(base64, format, name) {
 // MCP tools. Descriptions are kept short on purpose: every tool schema is sent
 // to the model on every turn.
 // ---------------------------------------------------------------------------
-const server = new McpServer({name: 'agy-in-chrome', version: '2.1.0'});
+const server = new McpServer({name: 'agy-in-chrome', version: '2.1.1'});
 
 server.registerTool(
   'pilot_start',
@@ -387,7 +387,8 @@ server.registerTool(
     const browserUrl = process.env.AGY_CHROME_BROWSER_URL;
     if (typeof background === 'boolean') state.background = background;
 
-    if (!browserUrl && (await isBridgeConnected(2500))) {
+    // The extension retries with backoff (up to 15s) while agy was closed.
+    if (!browserUrl && (await isBridgeConnected(16000))) {
       const res = await callExtensionBridge('ensureGroup', {initialUrl});
       return text(
         `Connected to your Chrome. Group "${state.groupTitle}": ${res.tabs?.length ?? 0} tab(s). Mode: ${state.background ? 'background' : 'foreground'}.${res.opened ? `\nOpened ${res.opened.url}` : ''}`,
@@ -751,16 +752,15 @@ server.registerTool(
     const selector = undefined;
     const format = png ? 'png' : 'jpeg';
     const quality = 85;
-    const res = await callExtensionBridge('screenshot', {fullPage, uid, region, selector, format, quality, maxWidth, clean, tabId});
+    const res = await callExtensionBridge('screenshot', {fullPage, uid, region, selector, format, quality, maxWidth, clean, tabId, preview: Boolean(inline)});
     const file = saveImage(res.base64, res.format, name);
     const kb = Math.round((res.base64.length * 3) / 4 / 1024);
     const content = [{type: 'text', text: `saved ${file} (${kb} KB)`}];
     if (inline) {
       // Send the model a small preview, not the full-resolution file.
       const preview =
-        region || (format === 'jpeg' && maxWidth && maxWidth <= 1024)
-          ? res
-          : await callExtensionBridge('screenshot', {uid, selector, clean, format: 'jpeg', quality: 60, maxWidth: 1024, tabId});
+        res.preview ||
+        (await callExtensionBridge('screenshot', {uid, selector, region, clean, format: 'jpeg', quality: 60, maxWidth: 1024, tabId}));
       content.push({type: 'image', data: preview.base64, mimeType: 'image/jpeg'});
       if (preview.viewport && preview.imgWidth) {
         // Lets the model click what it sees: pilot_click x,y are viewport CSS px.

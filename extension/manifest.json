@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Agy in Chrome",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Lets Antigravity (agy) work in your own Chrome inside its own tab group: visible cursor, forms, uploads, background tab recording and screenshots.",
   "permissions": [
     "tabs",

@@ -27,7 +27,16 @@ function setBadge(connected) {
     .catch(() => {});
 }
 
-function scheduleReconnect(delayMs = 2000) {
+// While agy isn't running nothing listens on the port, and Chrome logs every
+// failed attempt on the extension's Errors page. Back off (2s -> 15s) so that
+// list doesn't flood; reset as soon as a connection succeeds.
+let failures = 0;
+let nextTryAt = 0;
+function backoffMs() {
+  return Math.min(2000 * 2 ** failures, 15000);
+}
+
+function scheduleReconnect(delayMs = backoffMs()) {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -43,6 +52,7 @@ function logBridge(msg) {
 
 function connectWs() {
   logBridge(`connectWs called (cur=${ws?.readyState})`);
+  if (Date.now() < nextTryAt) return;
   if (
     ws &&
     (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
@@ -55,6 +65,8 @@ function connectWs() {
 
     socket.onopen = () => {
       logBridge('ws open');
+      failures = 0;
+      nextTryAt = 0;
       setBadge(true);
       socket.send(
         JSON.stringify({
@@ -101,7 +113,9 @@ function connectWs() {
         keepaliveTimer = null;
       }
       setBadge(false);
-      scheduleReconnect(2000);
+      if (!ev?.wasClean) failures++;
+      nextTryAt = Date.now() + backoffMs() - 50;
+      scheduleReconnect();
     };
 
     socket.onerror = ev => {
@@ -113,7 +127,8 @@ function connectWs() {
   } catch (err) {
     logBridge(`ws catch ${err?.message || err}`);
     setBadge(false);
-    scheduleReconnect(3000);
+    failures++;
+    scheduleReconnect();
   }
 }
 
@@ -521,7 +536,8 @@ async function locateAndAnimate(tabId, {uid, selector, text, x, y, label, clickA
         if (pre.y < 0 || pre.y + pre.height > innerHeight || pre.x < 0 || pre.x + pre.width > innerWidth) {
           el.scrollIntoView({behavior: 'instant', block: 'center', inline: 'center'});
           scrolled = true;
-          await new Promise(r => setTimeout(r, 30));
+          // No in-page timer here: background tabs throttle them to ~1s, and
+          // the instant scroll has already updated layout.
         }
       }
       const b = point
@@ -594,8 +610,12 @@ function modBits(mods) {
     .reduce((m, k) => m | (MOD_BITS[k.trim()] || 0), 0);
 }
 
+const hoverActive = new Set(); // tabs whose pointer was left over a hover target
+
 async function mouseClick(tabId, x, y, {button = 'left', clicks = 1, modifiers = 0} = {}) {
-  await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+  // Mouse moves are frame-aligned; a background tab gets few frames, so each
+  // move can stall ~0.7s. Press/release carry the position and are enough.
+  if (!backgroundMode) await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
   for (let n = 1; n <= clicks; n++) {
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button, clickCount: n, modifiers});
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button, clickCount: n, modifiers});
@@ -802,6 +822,7 @@ async function prepTab(tabId) {
 // over the bridge socket; the server writes them to disk and encodes the video.
 // ---------------------------------------------------------------------------
 const recordings = new Map(); // tabId -> {recId, opts, frames}
+const frameWaiters = new Map(); // tabId -> resolve, for screenshot frame pumping
 
 async function startScreencast(tabId, opts) {
   await chrome.debugger.sendCommand({tabId}, 'Page.startScreencast', {
@@ -837,6 +858,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   chrome.debugger
     .sendCommand({tabId}, 'Page.screencastFrameAck', {sessionId: params.sessionId})
     .catch(() => {});
+  frameWaiters.get(tabId)?.();
   const rec = recordings.get(tabId);
   if (!rec) return;
   // Chrome can push 60+ frames/s. Keep at most ~2x the output fps, but always
@@ -930,6 +952,21 @@ async function recordStop(recId) {
 // ---------------------------------------------------------------------------
 // Screenshots (also work on background tabs, via CDP)
 // ---------------------------------------------------------------------------
+async function shrinkImage(base64, format, maxWidth, quality = 0.6) {
+  const bin = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  const bmp = await createImageBitmap(new Blob([bin], {type: `image/${format}`}));
+  const k = Math.min(1, maxWidth / bmp.width);
+  const w = Math.round(bmp.width * k);
+  const h = Math.round(bmp.height * k);
+  const canvas = new OffscreenCanvas(w, h);
+  canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  const buf = new Uint8Array(await (await canvas.convertToBlob({type: 'image/jpeg', quality})).arrayBuffer());
+  let str = '';
+  for (let i = 0; i < buf.length; i += 0x8000) str += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return {base64: btoa(str), imgWidth: w};
+}
+
 async function takeScreenshot(tabId, params) {
   const format = params.format === 'png' ? 'png' : 'jpeg';
   const hasDbg = await ensureDebugger(tabId);
@@ -963,6 +1000,7 @@ async function takeScreenshot(tabId, params) {
     target = result;
   }
   const metrics = await sendCdp(tabId, 'Page.getLayoutMetrics');
+
   const vv = metrics.cssVisualViewport || metrics.visualViewport;
   const dprRes = await chrome.scripting
     .executeScript({target: {tabId}, func: () => window.devicePixelRatio})
@@ -1001,6 +1039,19 @@ async function takeScreenshot(tabId, params) {
       })
       .catch(() => {});
   if (params.clean) await setHud(false);
+  // A hidden tab barely produces frames, so a capture can wait seconds for
+  // one. A tiny screencast makes Chrome render it right away (a running
+  // recording already does this).
+  const pump = backgroundMode && !recordings.has(tabId);
+  if (pump) {
+    const first = new Promise(r => {
+      frameWaiters.set(tabId, r);
+      setTimeout(r, 600);
+    });
+    await sendCdp(tabId, 'Page.startScreencast', {format: 'jpeg', quality: 1, maxWidth: 32, maxHeight: 32}).catch(() => {});
+    await first;
+    frameWaiters.delete(tabId);
+  }
   try {
     const shot = s =>
       sendCdp(tabId, 'Page.captureScreenshot', {
@@ -1017,14 +1068,22 @@ async function takeScreenshot(tabId, params) {
       if (scale > 1) return shot(1);
       throw err;
     });
-    return {
+    const out = {
       base64: data,
       format,
       cssWidth: Math.round(clip.width),
       imgWidth: Math.round(clip.width * (target || params.fullPage || scale !== 1 ? scale : dpr)),
       viewport: !target && !params.fullPage,
     };
+    // Small JPEG for the model, made from the same capture (a second capture
+    // of a background tab can take seconds).
+    if (params.preview) {
+      const p = await shrinkImage(data, format, params.previewWidth || 1024).catch(() => null);
+      if (p) out.preview = {...p, cssWidth: out.cssWidth, viewport: out.viewport};
+    }
+    return out;
   } finally {
+    if (pump) await sendCdp(tabId, 'Page.stopScreencast').catch(() => {});
     if (params.clean) await setHud(true);
   }
 }
@@ -1109,6 +1168,7 @@ async function dispatchCommand(method, params) {
       if (hasDbg) {
         if (params.hover) {
           await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
+          hoverActive.add(tab.tabId);
           await sleep(250);
         } else {
           if (button === 'right') {
@@ -1122,7 +1182,8 @@ async function dispatchCommand(method, params) {
           // Moving the cursor can change the layout (a hover menu closes, a sticky
           // header appears), so re-measure the target after it arrives.
           let pt = {x: loc.rect.cx, y: loc.rect.cy};
-          if (targeted) {
+          if (targeted && (hoverActive.has(tab.tabId) || !backgroundMode)) {
+            hoverActive.delete(tab.tabId);
             await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
             await sleep(40);
             const now = await execIn(tab.tabId, () => {

@@ -234,7 +234,12 @@
         cursorEl.style.transform = `translate3d(${targetX}px, ${targetY}px, 0)`;
         resolve({x: targetX, y: targetY});
       };
-      // Hidden tabs never run requestAnimationFrame; never block the action on it.
+      // Background tab: nobody sees the animation, rAF doesn't run and timers are
+      // throttled to ~1s, so jump straight to the target instead of waiting.
+      if (document.visibilityState === 'hidden') {
+        finish();
+        return;
+      }
       setTimeout(finish, dur + 120);
 
       function step(now) {
