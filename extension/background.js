@@ -59,6 +59,27 @@ function connectWs() {
   ) {
     return;
   }
+  if (probing) return;
+  probing = true;
+  // Ask quietly first: a refused WebSocket is logged on the extension's
+  // Errors page every time, a caught fetch failure is not.
+  fetch(`http://127.0.0.1:${BRIDGE_PORT}/health`, {cache: 'no-store'})
+    .then(r => r.ok)
+    .catch(() => false)
+    .then(up => {
+      probing = false;
+      if (up) openSocket();
+      else {
+        failures++;
+        setBadge(false);
+        scheduleReconnect();
+      }
+    });
+}
+
+let probing = false;
+function openSocket() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   try {
     const socket = new WebSocket(BRIDGE_WS_URL);
     ws = socket;
@@ -140,7 +161,12 @@ chrome.alarms.onAlarm.addListener(alarm => {
 });
 chrome.runtime.onStartup.addListener(() => connectWs());
 chrome.runtime.onInstalled.addListener(() => connectWs());
-chrome.action.onClicked.addListener(() => connectWs());
+// Clicking the icon retries right away, skipping the backoff.
+chrome.action.onClicked.addListener(() => {
+  failures = 0;
+  nextTryAt = 0;
+  connectWs();
+});
 let currentMethod = 'idle';
 chrome.tabs.onActivated.addListener(info => {
   logBridge(`tab ${info.tabId} activated during ${currentMethod}`);

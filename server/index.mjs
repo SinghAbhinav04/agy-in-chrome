@@ -370,7 +370,7 @@ function saveImage(base64, format, name) {
 // MCP tools. Descriptions are kept short on purpose: every tool schema is sent
 // to the model on every turn.
 // ---------------------------------------------------------------------------
-const server = new McpServer({name: 'agy-in-chrome', version: '2.1.1'});
+const server = new McpServer({name: 'agy-in-chrome', version: '2.1.2'});
 
 server.registerTool(
   'pilot_start',
