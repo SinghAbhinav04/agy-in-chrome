@@ -12,8 +12,29 @@ Agy in Chrome is an agy plugin: a Chrome extension plus a small MCP server. agy 
 
 Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's tab through the Chrome DevTools Protocol, never through your real mouse or keyboard. You can keep using Chrome, or another app, while agy works, and nothing pops to the front.
 
+## Demo
+
+<p align="center">
+  <a href="assets/demo.mp4"><img src="assets/demo.webp" width="880" alt="Agy in Chrome demo: agy fills a form with made-up data and posts it, searches the web, scrolls, zooms in and out, takes a screenshot and opens it"></a>
+</p>
+
+<p align="center">
+  <a href="assets/demo.mp4"><b>▶ Watch the full video</b></a> (1080p, 36 s, with music)
+</p>
+
+What agy does in the clip:
+
+1. Fills a form with made-up data, including typing, a dropdown, checkboxes and dragging a slider.
+2. Submits the form.
+3. Runs a web search and scrolls the results.
+4. Zooms the page in and out.
+5. Takes a screenshot and opens it.
+
+The clip was recorded with `pilot_record_start` / `pilot_record_stop` from a **background tab** of a normal Chrome, with the user's own tab in front the whole time. The cursor and "Filling field" labels are the extension's overlay. The camera moves, captions and music were added afterwards.
+
 ## Contents
 
+- [Demo](#demo)
 - [Highlights](#highlights)
 - [Setup guide](#setup-guide)
 - [Using it](#using-it)
