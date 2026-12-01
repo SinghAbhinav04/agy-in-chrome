@@ -15,22 +15,20 @@ Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's 
 ## Demo
 
 <p align="center">
-  <a href="assets/demo.mp4"><img src="assets/demo.webp" width="880" alt="Agy in Chrome demo: agy fills a form with made-up data and posts it, searches the web, scrolls, zooms in and out, takes a screenshot and opens it"></a>
+  <a href="assets/demo.mp4"><img src="assets/demo.webp" width="880" alt="Agy in Chrome demo: fills a real job application in stealth mode and stops before Submit, researches five pages and writes report.txt, then finds a Reddit post, zooms in and takes a region screenshot"></a>
 </p>
 
 <p align="center">
-  <a href="assets/demo.mp4"><b>▶ Watch the full video</b></a> (1080p, 36 s, with music)
+  <a href="assets/demo.mp4"><b>▶ Watch the full video</b></a> (1080p, 89 s, with music; the preview above plays at 2× speed)
 </p>
 
-What agy does in the clip:
+What happens in the clip:
 
-1. Fills a form with made-up data, including typing, a dropdown, checkboxes and dragging a slider.
-2. Submits the form.
-3. Runs a web search and scrolls the results.
-4. Zooms the page in and out.
-5. Takes a screenshot and opens it.
+1. **Applies to a real job.** Opens a careers page on Lever, finds an engineering role and clicks Apply. Then it types the author's name, email, location and GitHub in **stealth mode** (`stealth: true`: human typing rhythm, curved mouse paths). It skips phone and address, and stops on **Submit application** without pressing it.
+2. **Researches five pages and writes a report.** A web search, a news article, Wikipedia, the job description and recent news, read with `pilot_read`, then summarised into `report.txt` with sources.
+3. **Zoom and screenshot.** Searches Reddit, opens a post, zooms in, takes a region screenshot (`pilot_screenshot` with `region`) and opens the saved file.
 
-The clip was recorded with `pilot_record_start` / `pilot_record_stop` from a **background tab** of a normal Chrome, with the user's own tab in front the whole time. The cursor and "Filling field" labels are the extension's overlay. The camera moves, captions and music were added afterwards.
+Each scene was recorded with `pilot_record_start` / `pilot_record_stop` from a **background tab** of a normal Chrome, while the user's own tab stayed in front. **The whole video was recorded by agy-in-chrome's own recording feature.** The steps are the plugin's MCP tool calls, the same ones agy makes. The cursor and "Filling field" labels are the extension's overlay. The captions, camera zooms and music were added afterwards.
 
 ## Contents
 
