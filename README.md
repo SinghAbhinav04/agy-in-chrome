@@ -40,6 +40,7 @@ Agent tabs stay **behind your tabs**. Clicks and keystrokes go into the agent's 
   - HTML5 drag and drop, drop zones, downloads
   - `alert` / `confirm` / "Leave site?" dialogs, which are accepted automatically and reported
 - **Several agy windows, one Chrome.** Each agy session keeps its own tab and never closes another session's tabs. If the session that owns the connection exits, another one takes over.
+- **Stealth mode (human-like interaction).** Interacts with pages like a real person: natural typing cadence with randomized key dwell and flight times, curved Bezier mouse paths with deceleration and micro-jitter, realistic click press-and-hold dwell times, smooth incremental scrolling, and `navigator.webdriver` masking.
 - **Visible cursor.** An animated cursor, highlight and click ripple are drawn in the page, so recordings show what the agent did.
 
 ## Setup guide
@@ -158,7 +159,7 @@ To watch agy work in the foreground instead, ask it to start with `background: f
 | Tool | What it does |
 |---|---|
 | **Session and tabs** | |
-| `pilot_start` | Connect to Chrome and prepare the tab group (`background` defaults to true) |
+| `pilot_start` | Connect to Chrome and prepare the tab group (`background` defaults to true, `stealth` for human-like interaction) |
 | `pilot_tabs` | List agent tabs (yours marked `*`, another agy session's tabs marked) and running recordings |
 | `pilot_open` | Open a URL in the current agent tab, or `newTab: true`. Returns the page snapshot |
 | `pilot_search` | Opens the DuckDuckGo, Google or Bing results page directly |
@@ -242,6 +243,7 @@ Set these in the `env` block of `mcp_config.json`:
 |---|---|---|
 | `AGY_PILOT_GROUP` / `AGY_PILOT_COLOR` | `Antigravity` / `blue` | Tab group name and colour |
 | `AGY_PILOT_BACKGROUND` | `1` | `0` brings agent tabs to the front |
+| `AGY_PILOT_STEALTH` | `0` | `1` enables stealth mode (human-like typing cadence, curved mouse movement, realistic click dwell times) |
 | `AGY_PILOT_PORT` | `38945` | Also change `BRIDGE_PORT` in `extension/background.js` |
 | `AGY_PILOT_OUTPUT_DIR` | unset | One folder for screenshots and recordings |
 | `AGY_PILOT_REC_WIDTH` / `AGY_PILOT_REC_QUALITY` / `AGY_PILOT_REC_BADGE` | `1280` / `70` / `1` | Recording size, JPEG quality, REC badge |

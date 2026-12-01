@@ -2,7 +2,7 @@
 
 When the user asks you to browse, search, fill forms, upload files, debug a web page, record or screenshot websites:
 
-1. Work only inside the `"Antigravity"` tab group of the user's own Chrome. Start with `pilot_start`; never touch the user's other tabs. Agent tabs stay in the background by default so the user can keep working.
+1. Work only inside the `"Antigravity"` tab group of the user's own Chrome. Start with `pilot_start`; never touch the user's other tabs. Agent tabs stay in the background by default so the user can keep working. Use `stealth: true` (or `AGY_PILOT_STEALTH=1`) on sensitive or anti-bot sites to interact like a real person (human typing cadence, curved mouse paths, click dwell times).
 2. Find elements cheaply: `pilot_snapshot` once per page, or `pilot_snapshot query="login button"` to get just the best matches. uids stay valid, so do not re-snapshot before every click. Snapshots include shadow DOM and iframes; a cross-origin iframe (card fields, embedded forms) is one `[f7] iframe` line: list it with `pilot_snapshot frame=f7` and use its `f7:e3` uids like any other. If a target is not found, the error lists the closest controls with uids: use one of those instead of taking a new snapshot.
 3. Act:
    - `pilot_click` (uid/text/selector, or x,y from a screenshot; `button`, `clicks: 2`, `modifiers`, `hover: true`).

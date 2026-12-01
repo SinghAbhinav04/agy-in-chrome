@@ -7,6 +7,11 @@ let ws = null;
 // Background mode: agent tabs are never brought to the front, so the user can
 // keep working in their own tabs while the agent acts (and records) behind them.
 let backgroundMode = false;
+// Stealth mode: interact like a real person (human typing cadence with randomized
+// flight and dwell times, curved mouse movement trajectories, click dwell times,
+// and avoidance of programmatic value injection).
+let stealthMode = false;
+const cursorPositions = new Map(); // tabId -> {x, y}
 let reconnectTimer = null;
 let keepaliveTimer = null;
 const attachedDebugTabs = new Set();
@@ -318,6 +323,7 @@ async function openTab(
     windowId: fresh.windowId,
     url: fresh.url || fresh.pendingUrl || url,
     title: fresh.title || '',
+    stealth: stealthMode,
   };
 }
 
@@ -438,6 +444,28 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   dialogLog.set(tabId, list.slice(-5));
 });
 
+async function injectStealthScripts(tabId) {
+  const code = `
+    try {
+      Object.defineProperty(Object.getPrototypeOf(navigator), 'webdriver', {
+        get: () => undefined,
+        configurable: true,
+      });
+    } catch (e) {
+      try {
+        Object.defineProperty(navigator, 'webdriver', {
+          get: () => undefined,
+          configurable: true,
+        });
+      } catch (e2) {}
+    }
+  `;
+  await chrome.debugger
+    .sendCommand({tabId}, 'Page.addScriptToEvaluateOnNewDocument', {source: code})
+    .catch(() => {});
+  await sendCdp(tabId, 'Runtime.evaluate', {expression: code}).catch(() => {});
+}
+
 async function ensureDebugger(tabId) {
   if (attachedDebugTabs.has(tabId)) return true;
   try {
@@ -455,6 +483,9 @@ async function ensureDebugger(tabId) {
     await chrome.debugger
       .sendCommand({tabId}, 'Emulation.setFocusEmulationEnabled', {enabled: true})
       .catch(() => {});
+    if (stealthMode) {
+      await injectStealthScripts(tabId);
+    }
     return true;
   } catch (err) {
     if (String(err?.message || '').includes('Another debugger')) {
@@ -874,17 +905,89 @@ function modBits(mods) {
     .reduce((m, k) => m | (MOD_BITS[k.trim()] || 0), 0);
 }
 
+function randomBetween(min, max) {
+  return min + Math.random() * (max - min);
+}
+function randomInt(min, max) {
+  return Math.floor(randomBetween(min, max + 1));
+}
+function randomGaussian(mean, stdev) {
+  const u = 1 - Math.random();
+  const v = Math.random();
+  const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  return mean + z * stdev;
+}
+
 const hoverActive = new Set(); // tabs whose pointer was left over a hover target
 
-async function mouseClick(tabId, x, y, {button = 'left', clicks = 1, modifiers = 0} = {}) {
-  // Moves are frame-aligned: on a background tab only send one when frames
-  // are being pumped (after a hover) or the tab is visible.
-  if (!backgroundMode || pumpDepth.has(tabId) || recordings.has(tabId)) {
-    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+async function stealthMouseMove(tabId, targetX, targetY) {
+  const cur = cursorPositions.get(tabId) || {
+    x: Math.max(100, Math.round(targetX - randomBetween(120, 220))),
+    y: Math.max(100, Math.round(targetY - randomBetween(80, 180))),
+  };
+  const startX = cur.x;
+  const startY = cur.y;
+  const dx = targetX - startX;
+  const dy = targetY - startY;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist < 4) {
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: Math.round(targetX), y: Math.round(targetY)});
+    cursorPositions.set(tabId, {x: targetX, y: targetY});
+    return;
   }
+
+  const steps = Math.min(20, Math.max(5, Math.floor(dist / 25)));
+  const curveDeviation = (Math.random() - 0.5) * Math.min(dist * 0.35, 70);
+  const midX = (startX + targetX) / 2 - (dy / dist) * curveDeviation;
+  const midY = (startY + targetY) / 2 + (dx / dist) * curveDeviation;
+
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const ease = 1 - Math.pow(1 - t, 3);
+    const inv = 1 - ease;
+    let x = inv * inv * startX + 2 * inv * ease * midX + ease * ease * targetX;
+    let y = inv * inv * startY + 2 * inv * ease * midY + ease * ease * targetY;
+
+    if (i < steps) {
+      x += (Math.random() - 0.5) * 1.5;
+      y += (Math.random() - 0.5) * 1.5;
+    }
+    x = Math.round(x);
+    y = Math.round(y);
+
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y});
+    await sleep(randomInt(6, 15));
+  }
+
+  cursorPositions.set(tabId, {x: targetX, y: targetY});
+}
+
+async function mouseClick(tabId, x, y, {button = 'left', clicks = 1, modifiers = 0, stealth = false} = {}) {
+  const isStealth = Boolean(stealth || stealthMode);
+  if (isStealth) {
+    await withFrames(tabId, async () => {
+      await stealthMouseMove(tabId, x, y);
+    });
+    await sleep(randomInt(35, 75));
+  } else if (!backgroundMode || pumpDepth.has(tabId) || recordings.has(tabId)) {
+    await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x, y, modifiers});
+    cursorPositions.set(tabId, {x, y});
+  }
+
   for (let n = 1; n <= clicks; n++) {
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button, clickCount: n, modifiers});
+    if (isStealth) {
+      await sleep(Math.max(35, Math.min(110, Math.round(randomGaussian(65, 18)))));
+    }
     await sendCdp(tabId, 'Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button, clickCount: n, modifiers});
+    if (isStealth && n < clicks) {
+      await sleep(Math.max(50, Math.min(130, Math.round(randomGaussian(80, 20)))));
+    }
+  }
+
+  if (isStealth) {
+    await sleep(randomInt(30, 60));
   }
 }
 
@@ -925,7 +1028,8 @@ function keyDef(name) {
   return [name, name, 0];
 }
 
-async function pressCombo(tabId, combo) {
+async function pressCombo(tabId, combo, {stealth = false} = {}) {
+  const isStealth = Boolean(stealth || stealthMode);
   const parts = combo.split('+').filter(Boolean);
   const main = parts.pop() || combo;
   const modifiers = modBits(parts.join('+'));
@@ -943,24 +1047,56 @@ async function pressCombo(tabId, combo) {
   } catch {
     await sendCdp(tabId, 'Input.dispatchKeyEvent', down);
   }
+  if (isStealth) {
+    await sleep(Math.max(30, Math.min(90, Math.round(randomGaussian(50, 12)))));
+  }
   await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyUp', ...base});
 }
 
-async function pressKeys(tabId, keys, repeat = 1) {
+async function pressKeys(tabId, keys, repeat = 1, {stealth = false} = {}) {
+  const isStealth = Boolean(stealth || stealthMode);
   const combos = String(keys).trim().split(/\s+/).filter(Boolean);
-  for (let i = 0; i < repeat; i++) for (const c of combos) await pressCombo(tabId, c);
+  for (let i = 0; i < repeat; i++) {
+    for (const c of combos) {
+      await pressCombo(tabId, c, {stealth: isStealth});
+      if (isStealth) await sleep(randomInt(35, 75));
+    }
+    if (isStealth && i < repeat - 1) await sleep(randomInt(60, 120));
+  }
 }
 
-async function typeText(tabId, value, perKey) {
-  if (!perKey) {
+async function typeText(tabId, value, perKey, {stealth = false} = {}) {
+  const isStealth = Boolean(stealth || stealthMode);
+  if (!perKey && !isStealth) {
     await sendCdp(tabId, 'Input.insertText', {text: value});
     return;
   }
-  for (const ch of value) {
-    if (ch === '\n') await pressCombo(tabId, 'Enter');
-    else {
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === '\n') {
+      await pressCombo(tabId, 'Enter', {stealth: isStealth});
+    } else {
       await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyDown', key: ch, text: ch, unmodifiedText: ch});
+      if (isStealth) {
+        const dwell = Math.max(30, Math.min(85, Math.round(randomGaussian(50, 12))));
+        await sleep(dwell);
+      }
       await sendCdp(tabId, 'Input.dispatchKeyEvent', {type: 'keyUp', key: ch});
+    }
+
+    if (isStealth && i < value.length - 1) {
+      let flight = Math.max(40, Math.min(180, Math.round(randomGaussian(85, 25))));
+      if (ch === ' ') {
+        flight += randomInt(35, 90);
+      } else if (/[.,!?;:]/.test(ch)) {
+        flight += randomInt(50, 130);
+      } else if (/[A-Z]/.test(ch)) {
+        flight += randomInt(20, 50);
+      }
+      if (Math.random() < 0.04) {
+        flight += randomInt(100, 200);
+      }
+      await sleep(flight);
     }
   }
 }
@@ -1428,6 +1564,14 @@ async function takeScreenshot(tabId, params) {
 
 async function dispatchCommand(method, params) {
   if (typeof params.background === 'boolean') backgroundMode = params.background;
+  if (typeof params.stealth === 'boolean') {
+    stealthMode = params.stealth;
+    if (stealthMode && attachedDebugTabs.size > 0) {
+      for (const tid of attachedDebugTabs) {
+        injectStealthScripts(tid).catch(() => {});
+      }
+    }
+  }
   params.session = params.session || 'default';
   sessionSeen.set(params.session, Date.now());
   currentMethod = method;
@@ -1491,6 +1635,7 @@ async function dispatchCommand(method, params) {
       const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       await prepTab(tab.tabId);
       resetNav(tab.tabId);
+      const isStealth = typeof params.stealth === 'boolean' ? params.stealth : stealthMode;
       const targeted = params.uid || params.selector || params.text;
       const button = ['left', 'right', 'middle'].includes(params.button) ? params.button : 'left';
       const clicks = Math.min(Math.max(Number(params.clicks) || 1, 1), 3);
@@ -1512,8 +1657,13 @@ async function dispatchCommand(method, params) {
       if (hasDbg) {
         if (params.hover) {
           await withFrames(tab.tabId, async () => {
-            await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
-            await sleep(120); // let hover menus open
+            if (isStealth) {
+              await stealthMouseMove(tab.tabId, loc.rect.cx, loc.rect.cy);
+              await sleep(randomInt(120, 240));
+            } else {
+              await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', x: loc.rect.cx, y: loc.rect.cy});
+              await sleep(120); // let hover menus open
+            }
           });
           hoverActive.add(tab.tabId);
         } else {
@@ -1528,11 +1678,23 @@ async function dispatchCommand(method, params) {
           // Moving the cursor can change the layout (a hover menu closes, a sticky
           // header appears), so re-measure the target after it arrives.
           let pt = {x: loc.rect.cx, y: loc.rect.cy};
+          if (isStealth && loc.rect.width > 6 && loc.rect.height > 6) {
+            const maxOffX = Math.min(loc.rect.width * 0.25, 12);
+            const maxOffY = Math.min(loc.rect.height * 0.25, 8);
+            pt = {
+              x: Math.round(pt.x + (Math.random() - 0.5) * 2 * maxOffX),
+              y: Math.round(pt.y + (Math.random() - 0.5) * 2 * maxOffY),
+            };
+          }
           const remeasure = targeted && (hoverActive.has(tab.tabId) || !backgroundMode);
           hoverActive.delete(tab.tabId);
           const run = async () => {
             if (remeasure) {
-              await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
+              if (isStealth) {
+                await stealthMouseMove(tab.tabId, pt.x, pt.y);
+              } else {
+                await sendCdp(tab.tabId, 'Input.dispatchMouseEvent', {type: 'mouseMoved', ...pt});
+              }
               await sleep(40);
               const now = await execIn(tab.tabId, () => {
                 const el = window.__agyDom?.one('[data-agy-target="1"]');
@@ -1540,10 +1702,10 @@ async function dispatchCommand(method, params) {
               }).catch(() => null);
               if (now && now.width) pt = {x: now.cx, y: now.cy};
             }
-            await mouseClick(tab.tabId, pt.x, pt.y, {button, clicks, modifiers: modBits(params.modifiers)});
+            await mouseClick(tab.tabId, pt.x, pt.y, {button, clicks, modifiers: modBits(params.modifiers), stealth: isStealth});
           };
-          // Pump frames only when a move is needed (after a hover).
-          if (remeasure) await withFrames(tab.tabId, run);
+          // Pump frames only when a move is needed (after a hover) or in stealth mode.
+          if (remeasure || isStealth) await withFrames(tab.tabId, run);
           else await run();
         }
       } else {
@@ -1564,6 +1726,7 @@ async function dispatchCommand(method, params) {
       const value = params.value == null ? '' : String(params.value);
       const targeted = Boolean(params.uid || params.selector || params.text);
       const clear = params.clear ?? targeted;
+      const isStealth = typeof params.stealth === 'boolean' ? params.stealth : stealthMode;
       let loc = null;
       let note = '';
       if (targeted) {
@@ -1579,7 +1742,7 @@ async function dispatchCommand(method, params) {
       }
       const kind = loc?.kind || 'focused';
       const ex = (f, a = []) => execIn(tab.tabId, f, a, loc?.frameId ?? null);
-      let typeIt = kind === 'editable' || kind === 'focused' || kind === 'other' || Boolean(params.typing);
+      let typeIt = isStealth || kind === 'editable' || kind === 'focused' || kind === 'other' || Boolean(params.typing);
 
       if (kind === 'select') {
         const r = await ex(val => {
@@ -1603,7 +1766,7 @@ async function dispatchCommand(method, params) {
       } else if (kind === 'check') {
         const want = /^(true|on|yes|1|checked|check)$/i.test(value);
         if (loc.checked !== want) {
-          if (hasDbg) await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
+          if (hasDbg) await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy, {stealth: isStealth});
           else await ex(() => window.__agyDom.one('[data-agy-target="1"]')?.click());
         }
         note = want ? ' (checked)' : ' (unchecked)';
@@ -1630,31 +1793,41 @@ async function dispatchCommand(method, params) {
       if (typeIt && kind !== 'select' && kind !== 'check') {
         if (!hasDbg) throw new Error('Typing needs the debugger (close DevTools on this tab).');
         if (loc) {
-          await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy);
-          await ex(shouldClear => {
-              const el = window.__agyDom.one('[data-agy-target="1"]');
-              if (!el) return;
-              if (document.activeElement !== el && !el.contains(document.activeElement)) el.focus();
-              const doc = el.ownerDocument;
-              if (typeof el.select === 'function' && 'value' in el) {
-                if (shouldClear) el.select();
-                else el.setSelectionRange?.(el.value.length, el.value.length);
-                return;
-              }
-              const range = doc.createRange();
-              range.selectNodeContents(el);
-              if (!shouldClear) range.collapse(false);
-              const sel = doc.getSelection();
-              sel.removeAllRanges();
-              sel.addRange(range);
-            },
-            [clear],
-          );
+          await mouseClick(tab.tabId, loc.rect.cx, loc.rect.cy, {stealth: isStealth});
+          if (isStealth && clear) {
+            await pressCombo(tab.tabId, 'ctrl+a', {stealth: true});
+            await sleep(randomInt(35, 75));
+            await pressCombo(tab.tabId, 'Backspace', {stealth: true});
+            await sleep(randomInt(45, 90));
+          } else {
+            await ex(shouldClear => {
+                const el = window.__agyDom.one('[data-agy-target="1"]');
+                if (!el) return;
+                if (document.activeElement !== el && !el.contains(document.activeElement)) el.focus();
+                const doc = el.ownerDocument;
+                if (typeof el.select === 'function' && 'value' in el) {
+                  if (shouldClear) el.select();
+                  else el.setSelectionRange?.(el.value.length, el.value.length);
+                  return;
+                }
+                const range = doc.createRange();
+                range.selectNodeContents(el);
+                if (!shouldClear) range.collapse(false);
+                const sel = doc.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+              },
+              [clear],
+            );
+          }
         } else if (clear) {
-          await pressCombo(tab.tabId, 'ctrl+a');
+          await pressCombo(tab.tabId, 'ctrl+a', {stealth: isStealth});
+          if (isStealth) await sleep(randomInt(35, 75));
+          await pressCombo(tab.tabId, 'Backspace', {stealth: isStealth});
+          if (isStealth) await sleep(randomInt(45, 90));
         }
-        if (value) await typeText(tab.tabId, value, Boolean(params.typing));
-        else if (clear) await pressCombo(tab.tabId, 'Backspace');
+        if (value) await typeText(tab.tabId, value, Boolean(params.typing || isStealth), {stealth: isStealth});
+        else if (clear && !isStealth) await pressCombo(tab.tabId, 'Backspace');
       }
 
       if (params.submit) {
@@ -1717,6 +1890,7 @@ async function dispatchCommand(method, params) {
     }
     case 'scroll': {
       const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
+      const isStealth = typeof params.stealth === 'boolean' ? params.stealth : stealthMode;
       const px = params.pixels || 600;
       const targeted = params.uid || params.selector || typeof params.x === 'number';
       const dir = params.direction || (targeted ? undefined : 'down');
@@ -1741,31 +1915,44 @@ async function dispatchCommand(method, params) {
       }
       // Scrolls the page, or (if the page itself can't move, as in Gmail/Slack and
       // many SPAs) the panel under the target / the middle of the screen.
-      const r = await execIn(
-        tab.tabId,
-        (dx, dy, targeted, px, py) => {
-          const D = window.__agyDom;
-          const se = document.scrollingElement || document.documentElement;
-          const tryScroll = el => {
-            const before = [el.scrollLeft, el.scrollTop];
-            el.scrollBy({left: dx, top: dy, behavior: 'instant'});
-            return el.scrollLeft !== before[0] || el.scrollTop !== before[1];
-          };
-          let start = null;
-          if (targeted) start = D.one('[data-agy-target="1"]') || (typeof px === 'number' ? D.atPoint(px, py) : null);
-          if (!start && tryScroll(se)) return {y: Math.round(se.scrollTop), height: se.scrollHeight};
-          if (!start) start = D.atPoint(innerWidth / 2, innerHeight / 2);
-          for (const el of D.scrollChain(start)) {
-            if (tryScroll(el)) {
-              return el === se
-                ? {y: Math.round(se.scrollTop), height: se.scrollHeight}
-                : {inner: true, y: Math.round(el.scrollTop), height: el.scrollHeight};
-            }
+      const scrollFn = (dx, dy, targeted, px, py) => {
+        const D = window.__agyDom;
+        const se = document.scrollingElement || document.documentElement;
+        const tryScroll = el => {
+          const before = [el.scrollLeft, el.scrollTop];
+          el.scrollBy({left: dx, top: dy, behavior: 'instant'});
+          return el.scrollLeft !== before[0] || el.scrollTop !== before[1];
+        };
+        let start = null;
+        if (targeted) start = D.one('[data-agy-target="1"]') || (typeof px === 'number' ? D.atPoint(px, py) : null);
+        if (!start && tryScroll(se)) return {y: Math.round(se.scrollTop), height: se.scrollHeight};
+        if (!start) start = D.atPoint(innerWidth / 2, innerHeight / 2);
+        for (const el of D.scrollChain(start)) {
+          if (tryScroll(el)) {
+            return el === se
+              ? {y: Math.round(se.scrollTop), height: se.scrollHeight}
+              : {inner: true, y: Math.round(el.scrollTop), height: el.scrollHeight};
           }
-          return {moved: false, y: Math.round(se.scrollTop), height: se.scrollHeight};
-        },
-        [delta[0], delta[1], Boolean(targeted), params.x ?? null, params.y ?? null],
-      );
+        }
+        return {moved: false, y: Math.round(se.scrollTop), height: se.scrollHeight};
+      };
+
+      let r;
+      if (isStealth && Math.abs(delta[0]) < 1e6 && Math.abs(delta[1]) < 1e6) {
+        const steps = 3;
+        const sDx = Math.round(delta[0] / steps);
+        const sDy = Math.round(delta[1] / steps);
+        let anyMoved = false;
+        for (let i = 0; i < steps; i++) {
+          const cur = await execIn(tab.tabId, scrollFn, [sDx, sDy, Boolean(targeted), params.x ?? null, params.y ?? null]);
+          if (cur && cur.moved !== false) anyMoved = true;
+          r = cur;
+          await sleep(randomInt(25, 45));
+        }
+        if (anyMoved && r && r.moved === false) delete r.moved;
+      } else {
+        r = await execIn(tab.tabId, scrollFn, [delta[0], delta[1], Boolean(targeted), params.x ?? null, params.y ?? null]);
+      }
       await sleep(60);
       return {direction: dir, label: loc?.label, ...r};
     }
@@ -1773,7 +1960,8 @@ async function dispatchCommand(method, params) {
       const tab = await resolveGroupTab(params.tabId, groupTitle, params.session);
       if (!(await ensureDebugger(tab.tabId))) throw new Error('Could not attach debugger to press keys.');
       resetNav(tab.tabId);
-      await pressKeys(tab.tabId, params.key, Math.min(Math.max(Number(params.repeat) || 1, 1), 100));
+      const isStealth = typeof params.stealth === 'boolean' ? params.stealth : stealthMode;
+      await pressKeys(tab.tabId, params.key, Math.min(Math.max(Number(params.repeat) || 1, 1), 100), {stealth: isStealth});
       await settle(tab.tabId, /enter/i.test(String(params.key)));
       return {key: params.key};
     }
