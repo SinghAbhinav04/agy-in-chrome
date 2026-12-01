@@ -24,6 +24,7 @@ const EXTENSION_DIR = path.join(PLUGIN_ROOT, 'extension');
 const DEFAULT_PROFILE_DIR = path.join(os.homedir(), '.gemini', 'cache', 'agy-in-chrome-profile');
 const DEFAULT_GROUP_TITLE = process.env.AGY_PILOT_GROUP || 'Antigravity';
 const DEFAULT_GROUP_COLOR = process.env.AGY_PILOT_COLOR || 'blue';
+const DEFAULT_STEALTH = process.env.AGY_PILOT_STEALTH === '1' || process.env.AGY_PILOT_STEALTH === 'true';
 const BRIDGE_PORT = Number(process.env.AGY_PILOT_PORT || 38945);
 const OUTPUT_ROOT = process.env.AGY_PILOT_OUTPUT_DIR;
 const RECORDINGS_DIR = OUTPUT_ROOT
@@ -267,6 +268,7 @@ async function callExtensionBridge(method, params = {}) {
     groupTitle: state.groupTitle,
     groupColor: state.groupColor,
     background: state.background,
+    stealth: state.stealth,
     session: SESSION_ID,
     ...params,
   };
@@ -298,6 +300,7 @@ const state = {
   groupColor: DEFAULT_GROUP_COLOR,
   // Standalone by default: the agent never takes over the user's tab or focus.
   background: process.env.AGY_PILOT_BACKGROUND !== '0',
+  stealth: DEFAULT_STEALTH,
 };
 
 // ---------------------------------------------------------------------------
@@ -441,24 +444,26 @@ server.registerTool(
     inputSchema: {
       initialUrl: z.string().optional(),
       background: z.boolean().optional().describe('Default true (never takes focus). false = bring agent tabs to front to watch.'),
+      stealth: z.boolean().optional().describe('Default false (or AGY_PILOT_STEALTH env). true = interact like a real person with realistic typing cadence, mouse paths, and click dwell times.'),
       allowNewBrowser: z.boolean().optional(),
     },
   },
-  async ({initialUrl, allowNewBrowser, background}) => {
+  async ({initialUrl, allowNewBrowser, background, stealth}) => {
     const browserUrl = process.env.AGY_CHROME_BROWSER_URL;
     if (typeof background === 'boolean') state.background = background;
+    if (typeof stealth === 'boolean') state.stealth = stealth;
 
     // The extension retries with backoff (up to 15s) while agy was closed.
     if (!browserUrl && (await isBridgeConnected(16000))) {
-      const res = await callExtensionBridge('ensureGroup', {initialUrl});
+      const res = await callExtensionBridge('ensureGroup', {initialUrl, stealth: state.stealth});
       return text(
-        `Connected to your Chrome. Group "${state.groupTitle}": ${res.tabs?.length ?? 0} tab(s). Mode: ${state.background ? 'background' : 'foreground'}.${res.opened ? `\nOpened ${res.opened.url}` : ''}`,
+        `Connected to your Chrome. Group "${state.groupTitle}": ${res.tabs?.length ?? 0} tab(s). Mode: ${state.background ? 'background' : 'foreground'}. Stealth: ${state.stealth ? 'enabled' : 'disabled'}.${res.opened ? `\nOpened ${res.opened.url}` : ''}`,
       );
     }
     await ensureFallbackBrowser({browserUrl, allowNewBrowser});
     if (await isBridgeConnected(4000)) {
-      const res = await callExtensionBridge('ensureGroup', {initialUrl});
-      return text(`Fallback ${state.mode}, bridge connected. ${res.tabs?.length ?? 0} tab(s).`);
+      const res = await callExtensionBridge('ensureGroup', {initialUrl, stealth: state.stealth});
+      return text(`Fallback ${state.mode}, bridge connected. ${res.tabs?.length ?? 0} tab(s). Stealth: ${state.stealth ? 'enabled' : 'disabled'}.`);
     }
     return text(`Fallback ${state.mode} ready, but the extension bridge did not connect.`);
   },
@@ -576,6 +581,7 @@ server.registerTool(
       clicks: z.number().optional().describe('2 = double, 3 = triple.'),
       modifiers: z.string().optional().describe('e.g. "ctrl+shift".'),
       hover: z.boolean().optional().describe('Move there without clicking.'),
+      stealth: z.boolean().optional().describe('Override stealth mode (curved mouse path, realistic click dwell time).'),
       snapshot: snapshotMode,
       tabId: tabIdArg,
     },
@@ -599,6 +605,7 @@ server.registerTool(
       clear: z.boolean().optional().describe('Replace existing text (default true with a target).'),
       submit: z.boolean().optional().describe('Press Enter after.'),
       typing: z.boolean().optional().describe('Real key-by-key typing (autocomplete fields).'),
+      stealth: z.boolean().optional().describe('Override stealth mode (human-like typing cadence with realistic flight/dwell delay).'),
       snapshot: z.enum(['diff', 'full', 'none']).optional().describe('Default none.'),
       tabId: tabIdArg,
     },
@@ -678,12 +685,13 @@ server.registerTool(
     inputSchema: {
       key: z.string().describe('Space-separated keys/combos: "Enter", "ctrl+a Backspace", "ArrowDown".'),
       repeat: z.number().optional(),
+      stealth: z.boolean().optional().describe('Override stealth mode for key press delay.'),
       tabId: tabIdArg,
     },
   },
-  async ({key, repeat, tabId}) => {
+  async ({key, repeat, stealth, tabId}) => {
     await requireBridge();
-    await callExtensionBridge('press', {key, repeat, tabId});
+    await callExtensionBridge('press', {key, repeat, stealth, tabId});
     return text(`pressed ${key}${repeat > 1 ? ` x${repeat}` : ''}`);
   },
 );
@@ -900,6 +908,7 @@ server.registerTool(
             value: z.string().optional(),
             submit: z.boolean().optional(),
             key: z.string().optional(),
+            stealth: z.boolean().optional(),
             direction: z.enum(['down', 'up', 'left', 'right', 'top', 'bottom']).optional(),
             url: z.string().optional(),
             ms: z.number().optional(),

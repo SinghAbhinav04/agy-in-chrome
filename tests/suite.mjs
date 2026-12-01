@@ -242,6 +242,24 @@ try {
   });
   check('batch', !/FAILED/.test(b.txt), b.txt.split('\n').slice(0, 2).join(' | '));
 
+  // --- stealth mode (human-like typing, clicking and webdriver evasion)
+  await step('stealth mode', async () => {
+    await tool('pilot_start', {stealth: true});
+    check('stealth masks navigator.webdriver', (await ev('navigator.webdriver == null')) === true);
+
+    const t0 = Date.now();
+    await tool('pilot_fill', {selector: '#kb', value: 'stealth', clear: true, stealth: true, snapshot: 'none'});
+    const elapsed = Date.now() - t0;
+    const typedVal = await ev("document.getElementById('kb').value");
+    check('stealth typing entered correct value', typedVal === 'stealth');
+    check('stealth typing has human pacing', elapsed >= 300, `${elapsed}ms`);
+
+    const tClick0 = Date.now();
+    await tool('pilot_click', {selector: '#dbl', clicks: 1, stealth: true, snapshot: 'none'});
+    const clickElapsed = Date.now() - tClick0;
+    check('stealth click has human dwell time', clickElapsed >= 80, `${clickElapsed}ms`);
+  });
+
   // --- a web page must not be able to drive the bridge
   await ev(
     `await fetch('http://127.0.0.1:${t.port}/rpc', {method: 'POST', body: JSON.stringify({method: 'openTab', params: {url: '${BASE}/app?pwned=1', groupTitle: 'Antigravity'}})}).then(r => r.status, () => 'blocked')`,
